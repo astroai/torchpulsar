@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "torchpulsar"
+version = "0.1.0"
+description = "Reads pulsar and radio burst data, SIGPROC filterbank and PSRFITS, straight into tensors of PyTorch and JAX"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "LICENSE-CRATES"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+remote = ["fsspec[http]"]
+test = ["astropy", "fsspec", "numpy", "pytest", "sigpyproc", "torch"]
+
+[tool.maturin]
+manifest-path = "module/Cargo.toml"
+module-name = "torchpulsar._native"
+python-source = "python"
+strip = true
+
+[tool.ruff]
+line-length = 120
+src = ["python", "tests"]
+
+[tool.ruff.lint]
+select = ["B", "E4", "E7", "E9", "F", "I", "RUF100", "UP"]
+ignore = ["B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The files of tests that pass are gigabytes.
+tmp_path_retention_policy = "failed"
