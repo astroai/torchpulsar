@@ -5,19 +5,34 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Error, Result, pool};
-use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, swap};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, scatter, swap};
 
-use crate::header::{Column, Layout};
+use crate::formats::vdif::{Found, Frames};
+use crate::header::unsupported;
+use crate::layout::{Blocks, Column, Last, Layout, Levels, Scales};
 
 /// A thread reads about so many bytes at a time.
 const PART: u64 = 1 << 20;
-/// Bytes between two samples that are read as well if there are fewer.
+/// Bytes between two pieces that are read as well if there are fewer.
 const GAP: u64 = 1 << 14;
+/// If a channel has its samples together, a part has at least so many bytes of each, but not more than `MOST` of all.
+const TOGETHER: u64 = 1 << 16;
+const MOST: u64 = 1 << 26;
 
 /// A file with its header.
+#[derive(Clone)]
 pub struct Open {
     pub origin: Arc<dyn Origin>,
     pub layout: Arc<Layout>,
+    /// What errors call it.
+    pub name: Arc<str>,
+}
+
+impl Open {
+    /// What somebody has asked for in the wrong way is not a matter of the file.
+    pub fn at(&self, error: Error) -> Error {
+        crate::file::at(error, &self.name)
+    }
 }
 
 /// Some indices of an axis. `step` counts from the one to the next.
@@ -29,12 +44,29 @@ pub struct Axis {
 }
 
 impl Axis {
+    /// All of an axis.
+    pub fn all(len: u64) -> Axis {
+        Axis { start: 0, count: usize::try_from(len).unwrap_or(usize::MAX), step: 1 }
+    }
+
     fn indices(self) -> impl Iterator<Item = u64> {
         (0..self.count as u64).map(move |i| self.start + i * self.step)
     }
+
+    /// Which of the indices lie within such a range.
+    pub fn within(self, range: Range<u64>) -> Range<usize> {
+        let first = |place: u64| (place.saturating_sub(self.start).div_ceil(self.step)).min(self.count as u64) as usize;
+        let (start, end) = (first(range.start), first(range.end));
+        start..end.max(start)
+    }
+
+    /// Some of the indices.
+    pub fn part(self, which: Range<usize>) -> Axis {
+        Axis { start: self.start + which.start as u64 * self.step, count: which.len(), step: self.step }
+    }
 }
 
-/// Samples, polarizations, channels and bins.
+/// Samples, polarizations, channels, and bins or parts.
 pub type Part = [Axis; 4];
 
 /// What the numbers become.
@@ -42,70 +74,222 @@ pub type Part = [Axis; 4];
 pub enum Numbers {
     /// Those in the file, of which one with few bits takes a byte.
     Raw,
-    /// Floats of 32 bits, after the scales and offsets that the file has for each channel, if it has any.
+    /// Floats of 32 bits, after the scales and offsets that the file has for each channel, if it has any. Voltages with
+    /// two parts become complex numbers of 64 bits.
     Scaled {
         /// Also times the weight of each channel.
         is_weighted: bool,
     },
 }
 
-fn len(part: &Part) -> usize {
+impl Numbers {
+    /// What tensors of them have.
+    pub fn dtype(self, layout: &Layout) -> DType {
+        match self {
+            Numbers::Raw => layout.dtype,
+            Numbers::Scaled { .. } if layout.last == Last::Parts => DType::Complex64,
+            Numbers::Scaled { .. } => DType::Float32,
+        }
+    }
+
+    /// The bytes of a number of the file in memory. A complex one has two of these.
+    pub fn size(self, layout: &Layout) -> usize {
+        if self == Numbers::Raw { layout.dtype.size() } else { 4 }
+    }
+}
+
+pub fn len(part: &Part) -> usize {
     part.iter().map(|axis| axis.count).product()
+}
+
+/// A box in one of several files, and where it goes in memory.
+pub struct Piece {
+    pub file: usize,
+    pub part: Part,
+    /// So many numbers of the files are before it.
+    pub at: usize,
 }
 
 /// Read boxes of the same shape, one behind the other in memory. All indices have to be within the file.
 pub fn read(open: &Open, boxes: &[Part], shape: &[usize], numbers: Numbers) -> Result<Array> {
-    let layout = &*open.layout;
-    let dtype = if numbers == Numbers::Raw { layout.dtype } else { DType::Float32 };
-    let mut array = Array::new(dtype, shape)?;
-    let sample = layout.numbers(1).expect("the layout was checked");
-    let mut parts = vec![];
-    for one in boxes.iter().filter(|part| len(part) > 0) {
-        // The time takes the bytes that are read, and those that are written.
-        let row = len(one) / one[0].count * dtype.size();
-        let cost = (sample * one[0].step.min(GAP / sample + 1)).max(row as u64);
-        let at_once = usize::try_from(PART / cost).unwrap_or(1).max(1);
-        for first in (0..one[0].count).step_by(at_once) {
-            let mut part = *one;
-            part[0].start += first as u64 * one[0].step;
-            part[0].count = at_once.min(one[0].count - first);
-            parts.push(part);
-        }
+    let mut array = Array::new(numbers.dtype(&open.layout), shape)?;
+    let mut at = 0;
+    let mut pieces = vec![];
+    for part in boxes {
+        pieces.push(Piece { file: 0, part: *part, at });
+        at += len(part);
     }
-    let mut rest = array.bytes_mut();
-    let mut jobs = Vec::with_capacity(parts.len());
-    for part in &parts {
-        jobs.push((part, rest.split_off_mut(..len(part) * dtype.size()).expect("the boxes fill the shape")));
-    }
-    let ask = |i: usize| each_run(layout, parts[i][0], |bytes, _| open.origin.prepare(bytes));
-    each_part(jobs, PART as usize, pool::available(), ask, |(part, out)| match numbers {
-        Numbers::Raw => raw(open, part, out),
-        Numbers::Scaled { is_weighted } => scaled(open, part, is_weighted, out),
-    })?;
+    read_into(std::slice::from_ref(open), &pieces, numbers, array.bytes_mut())?;
     Ok(array)
 }
 
-/// Calls `take` with samples that are read together: their bytes, and which of the indices they are.
-fn each_run(layout: &Layout, time: Axis, mut take: impl FnMut(Range<u64>, Range<usize>)) {
-    let sample = layout.numbers(1).expect("the layout was checked");
-    let place = |t: u64| layout.at + t / layout.samples * layout.row + t % layout.samples * sample;
-    let is_sparse = time.step.saturating_mul(sample) > GAP;
+/// Read pieces of files whose numbers are alike. The pieces are in the order of the memory.
+pub fn read_into(files: &[Open], pieces: &[Piece], numbers: Numbers, out: &mut [u8]) -> Result<()> {
+    let mut jobs = vec![];
+    let mut rest = out;
+    let mut done = 0;
+    for piece in pieces.iter().filter(|piece| len(&piece.part) > 0) {
+        let open = &files[piece.file];
+        let size = numbers.size(&open.layout);
+        let time = piece.part[0];
+        let row = len(&piece.part) / time.count;
+        let at_once = samples_at_once(&open.layout, &piece.part, row * size);
+        rest.split_off_mut(..(piece.at - done) * size).expect("the pieces are in order");
+        for first in (0..time.count).step_by(at_once) {
+            let mut part = piece.part;
+            part[0] = time.part(first..time.count.min(first + at_once));
+            let out = rest.split_off_mut(..len(&part) * size).expect("the pieces fit into the memory");
+            jobs.push((open, part, out));
+        }
+        done = piece.at + len(&piece.part);
+    }
+    let asked: Vec<_> = jobs.iter().map(|(open, part, _)| (*open, *part)).collect();
+    let ask = |i: usize| {
+        let (open, part) = &asked[i];
+        each_range(&open.layout, part, |bytes| open.origin.prepare(bytes));
+    };
+    each_part(jobs, PART as usize, pool::available(), ask, |(open, part, out)| {
+        match numbers {
+            Numbers::Raw => raw(open, &part, out).and_then(|lost| match open.layout.levels {
+                Levels::Table(_) if !lost.is_empty() => unsupported(
+                    "some of these samples were lost, and no number of the file can say that. Read them with \
+                     scaled=True, which gives 0",
+                ),
+                _ => Ok(()),
+            }),
+            Numbers::Scaled { is_weighted } => scaled(open, &part, is_weighted, out),
+        }
+        .map_err(|error| open.at(error))
+    })
+}
+
+/// How many samples one thread reads at a time. `row` is the bytes in memory of one.
+fn samples_at_once(layout: &Layout, part: &Part, row: usize) -> usize {
+    let [time, _, channels, _] = part;
+    let sample = layout.bytes(1).expect("the layout was checked").max(1);
+    // The time takes the bytes that are read, and those that are written.
+    let (read, least) = if is_by_channel(layout) {
+        let sample = (layout.strides[0] * layout.bits).div_ceil(8);
+        let least = (TOGETHER / sample.saturating_mul(time.step)).min(MOST / row as u64);
+        (sample * channels.count as u64 * time.step.min(GAP), least)
+    } else {
+        (sample * time.step.min(GAP / sample + 1), 1)
+    };
+    usize::try_from((PART / read.max(row as u64)).max(least)).unwrap_or(1).max(1)
+}
+
+/// Whether each channel has its samples one behind the other.
+fn is_by_channel(layout: &Layout) -> bool {
+    !matches!(layout.blocks, Blocks::Frames(_)) && layout.strides[0] < layout.strides[2]
+}
+
+/// Samples of a block, or some that no block has.
+struct Run {
+    /// The byte where the numbers of the block begin.
+    block: Option<u64>,
+    /// The first sample, counted from there.
+    first: u64,
+    /// Which of the wanted indices they are.
+    indices: Range<usize>,
+}
+
+/// Calls `take` with the samples that are in the same block.
+fn each_run(layout: &Layout, time: Axis, mut take: impl FnMut(Run)) {
     let mut i = 0;
     while i < time.count {
         let t = time.start + i as u64 * time.step;
-        // As many as this row of the file has.
-        let left = (layout.samples - t % layout.samples).div_ceil(time.step);
-        let count = if is_sparse { 1 } else { (time.count - i).min(usize::try_from(left).unwrap_or(usize::MAX)) };
-        let last = t + (count as u64 - 1) * time.step;
-        take(place(t)..place(last) + sample, i..i + count);
+        let (block, first, left) = match &layout.blocks {
+            Blocks::Even { at, apart, samples, count } => {
+                let block = (t / samples).min(count - 1);
+                let first = t - block * samples;
+                let is_last = block == count - 1;
+                (Some(at + block * apart), first, if is_last { u64::MAX } else { samples - first })
+            }
+            Blocks::Listed(places) => {
+                let next = places.partition_point(|place| place.start <= t);
+                let place = places[next - 1];
+                match (t - place.start, places.get(next)) {
+                    (first, _) if first < place.count => (Some(place.at), first, place.count - first),
+                    (_, Some(next)) => (None, 0, next.start - t),
+                    _ => unreachable!("the last block ends with the last sample"),
+                }
+            }
+            Blocks::Frames(_) => unreachable!("frames are found in another way"),
+        };
+        let count = usize::try_from(left.div_ceil(time.step)).unwrap_or(usize::MAX).min(time.count - i);
+        take(Run { block, first, indices: i..i + count });
         i += count;
     }
+}
+
+/// An axis of a box: how often it goes on, and by how many numbers in the file and in memory.
+#[derive(Clone, Copy)]
+struct Step {
+    count: usize,
+    from: u64,
+    to: usize,
+}
+
+/// The first number of a box within its block, and its axes, from the one that takes the smallest steps in the file on.
+fn steps(layout: &Layout, part: &Part, first: u64, count: usize) -> (u64, [Step; 4]) {
+    let [time, inner @ ..] = part;
+    let mut from = first * layout.strides[0];
+    let mut to = 1;
+    let mut steps = [Step { count: 1, from: 0, to: 0 }; 4];
+    for (i, axis) in inner.iter().enumerate().rev() {
+        from += axis.start * layout.strides[i + 1];
+        // The step of a single index can be any number.
+        steps[i + 1] = Step { count: axis.count, from: layout.strides[i + 1].saturating_mul(axis.step), to };
+        to *= axis.count;
+    }
+    steps[0] = Step { count, from: layout.strides[0].saturating_mul(time.step), to };
+    steps.sort_by_key(|step| step.from);
+    (from, steps)
+}
+
+/// So many numbers lie between the first one and the last one, with both.
+fn extent(steps: &[Step]) -> u64 {
+    steps.iter().fold(1, |all, step| all + (step.count as u64 - 1) * step.from)
+}
+
+/// Calls `take` with pieces of a box that are read together: the first number, its place in memory, and the axes.
+fn each_piece(bits: u64, from: u64, to: usize, steps: &[Step], take: &mut dyn FnMut(u64, usize, &[Step])) {
+    let Some((outer, inner)) = steps.split_last() else { return take(from, to, steps) };
+    if outer.count == 1 {
+        return each_piece(bits, from, to, inner, take);
+    }
+    if outer.from.saturating_sub(extent(inner)) * bits / 8 <= GAP {
+        return take(from, to, steps);
+    }
+    for i in 0..outer.count {
+        each_piece(bits, from + i as u64 * outer.from, to + i * outer.to, inner, take);
+    }
+}
+
+/// The bytes that have so many numbers of a block.
+fn bytes_of(block: u64, bits: u64, from: u64, count: u64) -> Range<u64> {
+    block + from * bits / 8..block + ((from + count) * bits).div_ceil(8)
+}
+
+/// Calls `take` with all bytes that a box needs.
+fn each_range(layout: &Layout, part: &Part, mut take: impl FnMut(Range<u64>)) {
+    if let Blocks::Frames(frames) = &layout.blocks {
+        return each_places(frames, part[0], |places, _| take(frames.bytes(places)));
+    }
+    each_run(layout, part[0], |run| {
+        let Some(block) = run.block else { return };
+        let (from, steps) = steps(layout, part, run.first, run.indices.len());
+        each_piece(layout.bits, from, 0, &steps, &mut |from, _, steps| {
+            take(bytes_of(block, layout.bits, from, extent(steps)));
+        });
+    });
 }
 
 thread_local! {
     /// Memory that the next part needs as well.
     static BYTES: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static NUMBERS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+    static UNPACKED: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
 fn room(bytes: &mut Vec<u8>, len: usize) -> Result<&mut [u8]> {
@@ -116,32 +300,56 @@ fn room(bytes: &mut Vec<u8>, len: usize) -> Result<&mut [u8]> {
     Ok(&mut bytes[..len])
 }
 
-fn raw(open: &Open, part: &Part, out: &mut [u8]) -> Result<()> {
-    if open.layout.bits < 8 {
-        return few_bits(open, part, out);
+/// Samples that the file does not have, of one polarization or of all.
+struct Lost {
+    indices: Range<usize>,
+    polarization: Option<usize>,
+}
+
+/// Write zeros for what is lost. Each number takes `size` bytes.
+fn clear(out: &mut [u8], part: &Part, size: usize, lost: &[Lost]) {
+    let polarization = part[2].count * part[3].count * size;
+    for Lost { indices, polarization: which } in lost {
+        for i in indices.clone() {
+            let row = &mut out[i * part[1].count * polarization..][..part[1].count * polarization];
+            match which {
+                None => row.fill(0),
+                Some(which) => row[which * polarization..][..polarization].fill(0),
+            }
+        }
     }
-    let Open { origin, layout } = open;
+}
+
+/// The numbers of the file, and 0 for those that are lost.
+fn raw(open: &Open, part: &Part, out: &mut [u8]) -> Result<Vec<Lost>> {
+    let mut lost = vec![];
+    found(open, part, out, &mut lost)?;
+    clear(out, part, open.layout.dtype.size(), &lost);
+    Ok(lost)
+}
+
+/// Those that are there.
+fn found(open: &Open, part: &Part, out: &mut [u8], lost: &mut Vec<Lost>) -> Result<()> {
+    let Open { origin, layout, .. } = open;
+    if let Blocks::Frames(frames) = &layout.blocks {
+        return in_frames(open, frames, part, out, lost);
+    }
+    if layout.bits < 8 {
+        return few_bits(open, part, out, lost);
+    }
     let size = layout.dtype.size();
     let swapped = (size > 1 && layout.is_big != cfg!(target_endian = "big")).then_some(size);
     let mut gather = Gather::new(origin, Encoding::Plain { size, swapped }, Goal::Read(out));
-    let [time, inner @ ..] = part;
-    // The numbers from one index of each axis to the next one, in the file.
-    let mut strides = [1; 3];
-    for axis in (0..2).rev() {
-        strides[axis] = strides[axis + 1] * layout.shape[axis + 2];
-    }
-    let sample = strides[0] * layout.shape[1];
-    let first: u64 = inner.iter().zip(strides).map(|(axis, stride)| axis.start * stride).sum();
     let mut done = Ok(());
-    each_run(layout, *time, |bytes, indices| {
-        let mut block = Block::run(bytes.start, first, 0, 1);
-        let mut len = 1;
-        for (axis, stride) in inner.iter().zip(strides).rev() {
-            block.repeat(axis.count, stride * axis.step, len);
-            len *= axis.count;
-        }
-        block.repeat(indices.len(), sample * time.step, len);
-        block.to = indices.start * len;
+    let row = len(part) / part[0].count;
+    each_run(layout, part[0], |run| {
+        let Some(bytes) = run.block else {
+            lost.push(Lost { indices: run.indices, polarization: None });
+            return;
+        };
+        let (from, steps) = steps(layout, part, run.first, run.indices.len());
+        let mut block = Block::run(bytes, from, run.indices.start * row, 1);
+        steps.iter().for_each(|step| block.repeat(step.count, step.from, step.to));
         if done.is_ok() {
             done = gather.add(block);
         }
@@ -151,35 +359,36 @@ fn raw(open: &Open, part: &Part, out: &mut [u8]) -> Result<()> {
 }
 
 /// Numbers of 1, 2 or 4 bits.
-fn few_bits(open: &Open, part: &Part, out: &mut [u8]) -> Result<()> {
+fn few_bits(open: &Open, part: &Part, out: &mut [u8], lost: &mut Vec<Lost>) -> Result<()> {
     let layout = &*open.layout;
-    let [time, polarizations, channels, _] = *part;
-    let sample = layout.numbers(1).expect("the layout was checked");
     let mut done = Ok(());
-    let row = len(part) / time.count;
+    let row = len(part) / part[0].count;
     BYTES.with_borrow_mut(|room| {
-        each_run(layout, time, |bytes, indices| {
-            if done.is_err() {
+        each_run(layout, part[0], |run| {
+            let Some(block) = run.block else {
+                lost.push(Lost { indices: run.indices, polarization: None });
                 return;
-            }
-            let out = &mut out[indices.start * row..indices.end * row];
-            done = bytes_of(open, bytes, room).map(|bytes| {
-                let mut out = out.chunks_exact_mut(channels.count);
-                for i in 0..indices.len() as u64 {
-                    let bytes = &bytes[(i * time.step * sample) as usize..][..sample as usize];
-                    for polarization in polarizations.indices() {
-                        let first = polarization * layout.shape[2] + channels.start;
-                        let out = out.next().expect("there is one for each");
-                        unpack(bytes, first as usize, channels.step as usize, layout.bits, layout.is_big, out);
-                    }
+            };
+            let (from, steps) = steps(layout, part, run.first, run.indices.len());
+            each_piece(layout.bits, from, run.indices.start * row, &steps, &mut |from, to, steps| {
+                if done.is_ok() {
+                    let bytes = view(open, bytes_of(block, layout.bits, from, extent(steps)), room);
+                    let first = (from * layout.bits % 8 / layout.bits) as usize;
+                    done = bytes.and_then(|bytes| unpack_box(layout, bytes, first, to, steps, out));
                 }
             });
         });
     });
-    done
+    done?;
+    if layout.dtype == DType::Int8 {
+        // The highest bit is the sign.
+        let shift = 8 - layout.bits;
+        out.iter_mut().for_each(|out| *out = ((*out << shift) as i8 >> shift) as u8);
+    }
+    Ok(())
 }
 
-fn bytes_of<'a>(open: &'a Open, range: Range<u64>, memory: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+fn view<'a>(open: &'a Open, range: Range<u64>, memory: &'a mut Vec<u8>) -> Result<&'a [u8]> {
     if let Some(bytes) = open.origin.view(range.clone()) {
         return Ok(bytes);
     }
@@ -188,10 +397,97 @@ fn bytes_of<'a>(open: &'a Open, range: Range<u64>, memory: &'a mut Vec<u8>) -> R
     Ok(bytes)
 }
 
+/// Give each number of a box a byte of its own. `first` counts from the first number of `bytes`.
+fn unpack_box(layout: &Layout, bytes: &[u8], first: usize, to: usize, steps: &[Step], out: &mut [u8]) -> Result<()> {
+    let mut block = Block::run(0, first as u64, to, 1);
+    steps.iter().for_each(|step| block.repeat(step.count, step.from, step.to));
+    let (bits, is_big) = (layout.bits, layout.is_big);
+    match block.repeats[..] {
+        [] => {
+            unpack(bytes, first, bits, is_big, &mut out[to..to + block.run]);
+            Ok(())
+        }
+        // Rows that are long enough go straight to their place.
+        [rows] if block.run >= 16 => {
+            for i in 0..rows.count {
+                let first = first + i * rows.from as usize;
+                unpack(bytes, first, bits, is_big, &mut out[to + i * rows.to..][..block.run]);
+            }
+            Ok(())
+        }
+        _ => UNPACKED.with_borrow_mut(|memory| {
+            let unpacked = room(memory, extent(steps) as usize)?;
+            unpack(bytes, first, bits, is_big, unpacked);
+            scatter(unpacked, first as u64, &block, Encoding::Plain { size: 1, swapped: None }, out)
+        }),
+    }
+}
+
+/// Calls `take` with places of frames that are read together, and which of the indices are in them.
+fn each_places(frames: &Frames, time: Axis, mut take: impl FnMut(Range<u64>, Range<usize>)) {
+    let place = |i: usize| (time.start + i as u64 * time.step) / frames.samples;
+    let is_sparse = time.step / frames.samples * frames.threads.len() as u64 * frames.size > GAP;
+    let at_once = if is_sparse { 1 } else { time.count };
+    for first in (0..time.count).step_by(at_once) {
+        take(place(first)..place(first + at_once - 1) + 1, first..first + at_once);
+    }
+}
+
+/// Numbers in the frames of VDIF.
+fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &mut Vec<Lost>) -> Result<()> {
+    let layout = &*open.layout;
+    let [time, threads, ..] = *part;
+    // Each frame has a single thread.
+    let mut one = *part;
+    one[1] = Axis { start: 0, count: 1, step: 1 };
+    let (thread_len, row) = (len(&one) / time.count, len(part) / time.count);
+    let mut done = Ok(());
+    each_places(frames, time, |places, indices| {
+        if done.is_err() {
+            return;
+        }
+        done = BYTES.with_borrow_mut(|memory| {
+            let mut found = vec![Found::Nothing; (places.end - places.start) as usize * frames.threads.len()];
+            let range = frames.bytes(places.clone());
+            let mut bytes = view(open, range.clone(), memory)?;
+            frames.find(bytes, range.start, places.clone(), &mut found)?;
+            if found.contains(&Found::Nothing) {
+                let range = frames.bytes_around(&*open.origin, places.clone())?;
+                bytes = view(open, range.clone(), memory)?;
+                frames.find(bytes, range.start, places.clone(), &mut found)?;
+            }
+            for (place, found) in places.zip(found.chunks_exact(frames.threads.len())) {
+                let start = place * frames.samples;
+                let within = time.within(start..start + frames.samples);
+                let within = within.start.max(indices.start)..within.end.min(indices.end);
+                if within.is_empty() {
+                    continue;
+                }
+                let first = time.start + within.start as u64 * time.step - start;
+                let (from, steps) = steps(layout, &one, first, within.len());
+                // The other threads are between two samples.
+                let steps = steps.map(|step| if step.to == thread_len { Step { to: row, ..step } } else { step });
+                for (i, thread) in threads.indices().enumerate() {
+                    let Found::At(at) = found[thread as usize] else {
+                        lost.push(Lost { indices: within.clone(), polarization: Some(i) });
+                        continue;
+                    };
+                    let numbers = bytes_of(at as u64, layout.bits, from, extent(&steps));
+                    let numbers = &bytes[numbers.start as usize..numbers.end as usize];
+                    let first = (from * layout.bits % 8 / layout.bits) as usize;
+                    unpack_box(layout, numbers, first, within.start * row + i * thread_len, &steps, out)?;
+                }
+            }
+            Ok(())
+        });
+    });
+    done
+}
+
 /// Numbers from the one with the number `first` on, each with a byte of its own.
-fn unpack(bytes: &[u8], first: usize, step: usize, bits: u64, is_big: bool, out: &mut [u8]) {
+fn unpack(bytes: &[u8], first: usize, bits: u64, is_big: bool, out: &mut [u8]) {
     match (bits, is_big) {
-        (1, true) => spread::<8>(bytes, first, step, out, |byte| {
+        (1, true) => spread::<8>(bytes, first, out, |byte| {
             [
                 byte >> 7,
                 byte >> 6 & 1,
@@ -203,7 +499,7 @@ fn unpack(bytes: &[u8], first: usize, step: usize, bits: u64, is_big: bool, out:
                 byte & 1,
             ]
         }),
-        (1, false) => spread::<8>(bytes, first, step, out, |byte| {
+        (1, false) => spread::<8>(bytes, first, out, |byte| {
             [
                 byte & 1,
                 byte >> 1 & 1,
@@ -216,23 +512,20 @@ fn unpack(bytes: &[u8], first: usize, step: usize, bits: u64, is_big: bool, out:
             ]
         }),
         (2, true) => {
-            spread::<4>(bytes, first, step, out, |byte| [byte >> 6, byte >> 4 & 3, byte >> 2 & 3, byte & 3]);
+            spread::<4>(bytes, first, out, |byte| [byte >> 6, byte >> 4 & 3, byte >> 2 & 3, byte & 3]);
         }
         (2, false) => {
-            spread::<4>(bytes, first, step, out, |byte| [byte & 3, byte >> 2 & 3, byte >> 4 & 3, byte >> 6]);
+            spread::<4>(bytes, first, out, |byte| [byte & 3, byte >> 2 & 3, byte >> 4 & 3, byte >> 6]);
         }
-        (_, true) => spread::<2>(bytes, first, step, out, |byte| [byte >> 4, byte & 15]),
-        (_, false) => spread::<2>(bytes, first, step, out, |byte| [byte & 15, byte >> 4]),
+        (4, true) => spread::<2>(bytes, first, out, |byte| [byte >> 4, byte & 15]),
+        (4, false) => spread::<2>(bytes, first, out, |byte| [byte & 15, byte >> 4]),
+        _ => out.copy_from_slice(&bytes[first..first + out.len()]),
     }
 }
 
 /// `N` is how many numbers a byte has.
-fn spread<const N: usize>(bytes: &[u8], first: usize, step: usize, out: &mut [u8], split: impl Fn(u8) -> [u8; N]) {
+fn spread<const N: usize>(bytes: &[u8], first: usize, out: &mut [u8], split: impl Fn(u8) -> [u8; N]) {
     let one = |i: usize| split(bytes[i / N])[i % N];
-    if step > 1 {
-        out.iter_mut().enumerate().for_each(|(i, out)| *out = one(first + i * step));
-        return;
-    }
     // Up to the next whole byte, all whole bytes, and the rest.
     let (head, rest) = out.split_at_mut((first.next_multiple_of(N) - first).min(out.len()));
     head.iter_mut().enumerate().for_each(|(i, out)| *out = one(first + i));
@@ -251,14 +544,12 @@ struct Factors {
 }
 
 impl Factors {
-    fn of(open: &Open, row: u64, is_weighted: bool) -> Result<Factors> {
+    fn of(open: &Open, scales: &Scales, row: u64, is_weighted: bool) -> Result<Factors> {
         let layout = &*open.layout;
-        let (Some(scales), Some((table, ..))) = (&layout.scales, &layout.table) else {
-            return Ok(Factors { scales: None, offsets: None, weights: None });
-        };
+        let table = layout.table.as_ref().expect("only a table has scales");
         let read = |column: &Option<Column>, count: u64| {
             let Some(column) = column else { return Ok(None) };
-            let at = table + row * layout.row + column.at;
+            let at = table.at + row * table.row + column.at;
             let bytes = open.origin.read_range(at..at + 4 * count)?;
             Ok::<_, Error>(Some(bytes.as_chunks().0.iter().map(|bytes| f32::from_be_bytes(*bytes)).collect()))
         };
@@ -274,26 +565,37 @@ impl Factors {
 fn scaled(open: &Open, part: &Part, is_weighted: bool, out: &mut [u8]) -> Result<()> {
     let layout = &*open.layout;
     let [time, polarizations, channels, bins] = *part;
-    let zero = layout.scales.as_ref().map_or(0.0, |scales| scales.zero);
     let count = len(part);
     let row = count / time.count;
     NUMBERS.with_borrow_mut(|numbers| {
         let numbers = room(numbers, count * layout.dtype.size())?;
-        raw(open, part, numbers)?;
-        into_floats(numbers, layout.dtype, out);
-        let mut known: Option<(u64, Factors)> = None;
-        for (t, out) in time.indices().zip(out.chunks_exact_mut(row * 4)) {
-            let number = t / layout.samples;
-            if known.as_ref().is_none_or(|(before, _)| *before != number) {
-                known = Some((number, Factors::of(open, number, is_weighted)?));
+        let lost = raw(open, part, numbers)?;
+        match (&layout.levels, &layout.blocks) {
+            (Levels::Table(levels), _) => {
+                let (out, _) = out.as_chunks_mut::<4>();
+                // No number has more bits than there are levels for.
+                out.iter_mut().zip(&*numbers).for_each(|(out, code)| *out = levels[*code as usize].to_ne_bytes());
             }
-            let factors = &known.as_ref().expect("it was made just now").1;
-            for (polarization, out) in
-                polarizations.indices().zip(out.chunks_exact_mut(channels.count * bins.count * 4))
-            {
-                scale(out, factors, zero, polarization * layout.shape[2], channels, bins.count);
+            (Levels::Scales(scales), Blocks::Even { samples, .. }) => {
+                into_floats(numbers, layout.dtype, out);
+                let mut known: Option<(u64, Factors)> = None;
+                for (t, out) in time.indices().zip(out.chunks_exact_mut(row * 4)) {
+                    let number = t / samples;
+                    if known.as_ref().is_none_or(|(before, _)| *before != number) {
+                        known = Some((number, Factors::of(open, scales, number, is_weighted)?));
+                    }
+                    let factors = &known.as_ref().expect("it was made just now").1;
+                    for (polarization, out) in
+                        polarizations.indices().zip(out.chunks_exact_mut(channels.count * bins.count * 4))
+                    {
+                        let first = polarization * layout.shape[2];
+                        scale(out, factors, scales.zero, first, channels, bins.count);
+                    }
+                }
             }
+            _ => into_floats(numbers, layout.dtype, out),
         }
+        clear(out, part, 4, &lost);
         Ok(())
     })
 }
@@ -353,18 +655,19 @@ fn into_floats(numbers: &[u8], dtype: DType, out: &mut [u8]) {
 pub fn column(open: &Open, name: &str) -> Result<Array> {
     let layout = &*open.layout;
     let missing = || Error::Argument(format!("this file has no table with a column {name:?}"));
-    let (at, columns, rows) = layout.table.as_ref().ok_or_else(missing)?;
-    let column = columns.iter().find(|column| column.name.eq_ignore_ascii_case(name)).ok_or_else(missing)?;
+    let table = layout.table.as_ref().ok_or_else(missing)?;
+    let column = table.columns.iter().find(|column| column.name.eq_ignore_ascii_case(name)).ok_or_else(missing)?;
     let Some(dtype) = column.dtype().filter(|_| !column.is_scaled) else {
         return Err(Error::Unsupported(format!("the column {name} has no plain numbers")));
     };
     let count = |len: u64| usize::try_from(len).map_err(|_| Error::Memory("this is too large".into()));
-    let mut array = Array::new(dtype, &[count(*rows)?, count(column.count)?])?;
+    let mut array = Array::new(dtype, &[count(table.rows)?, count(column.count)?])?;
     let len = count(column.count)? * dtype.size();
     if len > 0 {
         let out = array.bytes_mut();
-        for (row, out) in (0..*rows).zip(out.chunks_exact_mut(len)) {
-            open.origin.read_at(out, at + row * layout.row + column.at)?;
+        for (row, out) in (0..table.rows).zip(out.chunks_exact_mut(len)) {
+            let read = open.origin.read_at(out, table.at + row * table.row + column.at);
+            read.map_err(|error| open.at(error))?;
         }
         if cfg!(target_endian = "little") {
             swap(out, (dtype.size() > 1).then_some(dtype.size()));

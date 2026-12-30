@@ -17,7 +17,10 @@
 //! ```
 
 pub mod file;
+pub mod formats;
 pub mod header;
+pub mod layout;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod read;
+pub mod recording;

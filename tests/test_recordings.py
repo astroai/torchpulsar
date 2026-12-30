@@ -1,110 +1,13 @@
 import multiprocessing
 import pickle
-import struct
 
 import numpy as np
 import pytest
 import torch
+from astropy.io import fits
+from files import filterbank, numbers, psrfits, same, windows
 
 import torchpulsar
-
-fits = pytest.importorskip("astropy.io.fits")
-
-
-def numbers(shape, bits, seed=0, signed=False):
-    random = np.random.default_rng(seed)
-    if bits == 32:
-        return random.normal(size=shape).astype("f4")
-    dtype = np.dtype(f"{'i' if signed else 'u'}{max(bits, 8) // 8}")
-    low, high = (-(1 << bits - 1), 1 << bits - 1) if signed else (0, 1 << bits)
-    return random.integers(low, high, shape, dtype)
-
-
-def pack(array, bits, bitorder):
-    if bits >= 8:
-        return array.tobytes()
-    each = (array.reshape(-1, 1) >> np.arange(bits)[:: 1 if bitorder == "little" else -1]) & 1
-    return np.packbits(each.astype("u1").ravel(), bitorder=bitorder).tobytes()
-
-
-def filterbank(array, bits, **more):
-    """The bytes of a file of SIGPROC."""
-
-    def text(value):
-        return struct.pack("<i", len(value)) + value.encode()
-
-    names = {"nchans": array.shape[2], "nifs": array.shape[1], "nbits": bits, "tsamp": 1e-3, "fch1": 1500.0}
-    names |= {"foff": -0.5, "source_name": "J0000+0000", "src_raj": 1234.5, **more}
-    data = text("HEADER_START")
-    for name, value in names.items():
-        data += text(name)
-        if name == "signed":
-            data += struct.pack("b", value)
-        else:
-            data += {int: lambda v: struct.pack("<i", v), float: lambda v: struct.pack("<d", v), str: text}[
-                type(value)
-            ](value)
-    return data + text("HEADER_END") + pack(array, bits, "little")
-
-
-def psrfits(path, array, bits, rows, *, signed=False, zero=None, mode="SEARCH"):
-    """Writes (samples, polarizations, channels[, bins])."""
-    folded = array.ndim == 4
-    per_row = len(array) // rows
-    axes = array.shape[1:]
-    kind = {16: "I", 32: "E"}.get(bits, "B")
-    packed = [pack(part.astype(part.dtype.newbyteorder(">")), bits, "big") for part in np.split(array, rows)]
-    data = np.stack([np.frombuffer(one, {"I": ">i2", "E": ">f4", "B": "u1"}[kind]) for one in packed])
-    random = np.random.default_rng(1)
-    channels = axes[1]
-    scales = random.uniform(0.5, 2, (rows, axes[0] * channels)).astype("f4")
-    offsets = random.normal(size=scales.shape).astype("f4")
-    weights = random.integers(0, 2, (rows, channels)).astype("f4")
-    frequencies = np.broadcast_to(np.linspace(1200, 1500, channels), (rows, channels))
-    table = fits.BinTableHDU.from_columns(
-        [
-            fits.Column("OFFS_SUB", "1D", array=np.arange(rows) * 0.5),
-            fits.Column("DAT_FREQ", f"{channels}D", array=frequencies),
-            fits.Column("DAT_WTS", f"{channels}E", array=weights),
-            fits.Column("DAT_OFFS", f"{offsets.shape[1]}E", array=offsets),
-            fits.Column("DAT_SCL", f"{scales.shape[1]}E", array=scales),
-            fits.Column("DATA", f"{data.shape[1]}{kind}", array=data),
-        ],
-        name="SUBINT",
-    )
-    header = {"NPOL": axes[0], "NCHAN": channels, "NBITS": bits, "NSBLK": per_row, "TBIN": 1e-3, "SIGNINT": int(signed)}
-    header |= {"NBIN": axes[2] if folded else 1, "NSBLK": 1 if folded else per_row}
-    if zero is not None:
-        header["ZERO_OFF"] = zero
-    table.header.update(header)
-    first = fits.PrimaryHDU()
-    first.header["OBS_MODE"] = "PSR" if folded else mode
-    first.header["TELESCOP"] = ("it''s".replace("''", "'"), "a / comment")
-    other = fits.ImageHDU(np.zeros((3, 1000), "i2"))
-    fits.HDUList([first, other, table]).writeto(path, overwrite=True)
-    return scales, offsets, weights
-
-
-def same(found, wanted):
-    found = found.numpy() if isinstance(found, torch.Tensor) else np.asarray(found)
-    assert found.dtype == wanted.dtype and found.shape == wanted.shape
-    assert np.array_equal(found, wanted)
-
-
-def windows(file, array, count=60, seed=2):
-    random = np.random.default_rng(seed)
-    same(file[...], array)
-    for _ in range(count):
-        index = []
-        for length in array.shape:
-            if random.random() < 0.2:
-                index.append(int(random.integers(-length, length)))
-            else:
-                start, stop = sorted(random.integers(0, length + 1, 2).tolist())
-                index.append(slice(start, stop, int(random.choice([1, 1, 1, 2, 5]))))
-        index = tuple(index[: random.integers(1, len(index) + 1)])
-        same(file[index], array[index])
-        yield index
 
 
 KINDS = [(1, False), (2, False), (4, False), (8, False), (8, True), (16, False), (16, True), (32, False)]
