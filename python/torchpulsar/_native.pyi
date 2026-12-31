@@ -81,8 +81,10 @@ class File:
         """All samples, `size` at a time: pairs of a first sample and a tensor. Each has the last `overlap` samples of
         the one before it again.
         """
-    def column(self, name: str) -> Any:
-        """A column of the table SUBINT of PSRFITS, such as "DAT_WTS", with a row for each of its rows."""
+    def column(self, name: str, *, library: Library = None, device: Any = None) -> Any:
+        """A column of the table SUBINT of PSRFITS, such as "DAT_WTS", with a row for each of its rows. Many have 64 bits,
+        which the GPU of a Mac does not take, and JAX only with a setting: `library` and `device` are for this one alone.
+        """
     def __getitem__(self, key: Index) -> Any: ...
     def __len__(self) -> int: ...
 
@@ -108,7 +110,9 @@ class Shifts:
     def add(self, numbers: Any, length: int, *, spread: bool = False) -> Any: ...
 
 def open(source: Any, library: Library = "torch", device: Any = None, gaps: bool = False) -> File:
-    """Open a path, an address, a file that is open in Python, bytes, or a list of them as one recording."""
+    """Open a path, an address, a file that is open in Python, bytes, or a list of them as one recording. `device` is one
+    of PyTorch, or for JAX a name such as "gpu" or "cuda:1", one of `jax.devices()`, or a sharding.
+    """
 
 def keep_unpacked(bytes: int) -> None:
     """Keep no more than so many bytes of unpacked chunks of HDF5, for all files together. It is 256 MB otherwise."""

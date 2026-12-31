@@ -10,7 +10,7 @@ use bolide_base::{Array, Error, Result};
 use crate::file::{File, with_all};
 use crate::formats::vdif::Frames;
 use crate::layout::{Blocks, Layout};
-use crate::read::{self, Axis, Numbers, Part, Piece, len, read_into};
+use crate::read::{self, Numbers, Part, Piece, Span, len, read_into};
 
 /// So many files are open at the same time, and those of HDF5 twice. Some systems allow no more than 256 for a process,
 /// and this may not be the only thing it does.
@@ -152,12 +152,12 @@ impl Recording {
                 if item.start > last {
                     break;
                 }
-                let within = time.within(item.start..item.start + item.count);
+                let within = read::within(time, item.start..item.start + item.count);
                 if within.is_empty() {
                     continue;
                 }
                 let mut one = *part;
-                one[0] = time.part(within.clone());
+                one[0] = read::part(time, within.clone());
                 one[0].start -= item.start;
                 pieces.push(Piece { file, part: one, at: at + within.start * row });
             }
@@ -265,7 +265,7 @@ impl Recording {
 
     /// All of an axis for each, to read everything.
     pub fn all(&self) -> Part {
-        self.shape().map(Axis::all)
+        self.shape().map(Span::all)
     }
 }
 
