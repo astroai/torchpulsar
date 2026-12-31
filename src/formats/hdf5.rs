@@ -115,7 +115,7 @@ pub fn open(file: &Arc<File>) -> Result<(Layout, Dataset)> {
 
 /// Read boxes, one behind the other in memory, as numbers of this type.
 pub fn read(data: &Dataset, parts: &[read::Part], dtype: DType, out: &mut [u8]) -> Result<()> {
-    let range = |axis: &read::Axis| Axis::Range { start: axis.start, step: axis.step, count: axis.count };
+    let range = |span: &read::Span| Axis::Range { start: span.start, step: span.step, count: span.count };
     let requests: Vec<_> = parts.iter().map(|part| Request::new(part[..3].iter().map(range).collect())).collect();
     data.load_into(out, &requests, Ask { column: 0, dtype: Some(dtype) }, None)
 }

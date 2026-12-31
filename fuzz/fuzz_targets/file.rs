@@ -11,7 +11,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use torchpulsar::file::File;
 use torchpulsar::layout::Last;
-use torchpulsar::read::{Axis, Numbers, Open, column, read};
+use torchpulsar::read::{Numbers, Open, Span, column, read};
 use torchpulsar::recording::Recording;
 
 /// A window that is larger is not read.
@@ -29,7 +29,7 @@ fn look(open: &Open, seed: u64) -> Result<()> {
     }
     let mut lens = shape;
     lens[0] = samples;
-    let whole = lens.map(|len| Axis { start: 0, count: len as usize, step: 1 });
+    let whole = lens.map(Span::all);
     let mut random = seed;
     let mut next = |below: u64| {
         random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -37,12 +37,11 @@ fn look(open: &Open, seed: u64) -> Result<()> {
     };
     let part = lens.map(|len| {
         let (start, step) = (next(len), 1 + next(3));
-        Axis { start, count: 1 + next((len - start).div_ceil(step)) as usize, step }
+        Span { start, count: 1 + next((len - start).div_ceil(step)) as usize, step }
     });
     let mut places = vec![0];
-    for (axis, len) in part.iter().zip(lens) {
-        let indices = (0..axis.count as u64).map(|i| axis.start + i * axis.step);
-        places = places.iter().flat_map(|place| indices.clone().map(move |i| place * len + i)).collect();
+    for (span, len) in part.iter().zip(lens) {
+        places = places.iter().flat_map(|place| span.places().map(move |i| place * len + i)).collect();
     }
     for numbers in [Numbers::Raw, Numbers::Scaled { is_weighted: true }] {
         // Complex numbers have both parts.
@@ -50,8 +49,8 @@ fn look(open: &Open, seed: u64) -> Result<()> {
         if is_complex && part[3] != whole[3] {
             continue;
         }
-        let shape = |part: &[Axis; 4]| {
-            let shape = part.map(|axis| axis.count);
+        let shape = |part: &[Span; 4]| {
+            let shape = part.map(|span| span.count);
             if is_complex { shape[..3].to_vec() } else { shape.to_vec() }
         };
         let Ok(all) = read(open, &[whole], &shape(&whole), numbers) else { continue };

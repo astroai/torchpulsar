@@ -15,7 +15,8 @@ in Rust, and `import torchpulsar` needs no other package.
 ```python
 import torchpulsar
 
-file = torchpulsar.open("search.fil")  # or a URL, "s3://…", bytes, an open file. library="jax" or "numpy"
+file = torchpulsar.open("search.fil")  # or a URL, "s3://…", bytes, an open file
+torchpulsar.open("search.fil", library="jax", device="gpu")  # or "numpy". PyTorch has devices as well
 file.shape, file.bits  # (262144, 1, 1024), 2: samples, polarizations, channels
 file.header["source_name"], file.start, file.step, file.frequencies  # a day and seconds, seconds, and MHz
 
@@ -84,8 +85,9 @@ has them.
 PSRFITS has a scale, an offset and a weight for each channel in each of its rows. `scaled=True` gives `(number -
 ZERO_OFF) * DAT_SCL + DAT_OFFS`, and `weighted=True` also multiplies that by `DAT_WTS`, which is 0 for channels that
 somebody has left out. It calculates with 64 bits and rounds once. `file.column("DAT_WTS")` has the columns themselves,
-and `file.subint_header` the header of their table. SIGPROC has no scales, so `scaled=True` only makes floats. Voltages
-get the same levels as in baseband.
+and `file.subint_header` the header of their table. Some columns have 64 bits, which the GPU of a Mac does not take, and
+JAX only with a setting: `file.column("OFFS_SUB", library="numpy")` works for all files. SIGPROC has no scales, so
+`scaled=True` only makes floats. Voltages get the same levels as in baseband.
 
 dspsr and sigpyproc differ from this formula: they take fixed levels for 2 bits, and do not subtract ZERO_OFF from 16
 bits.
@@ -127,7 +129,7 @@ It does not read Mark 4 and Mark 5B, folded files of SIGPROC, or time series of 
 folded pulses. Like blimpy, it does not look at the dataset `mask` in files of Breakthrough Listen, and
 [torchhdf5](https://github.com/astroai/torchhdf5) reads that one. Frequencies are those of the first row of PSRFITS. The
 tests run dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has run `ops` on one of NVIDIA
-yet.
+yet. For the devices of JAX, a second device of the CPU stood in for a GPU.
 
 ## Install and develop
 

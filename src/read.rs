@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use bolide_base::index::Span;
 use bolide_base::{Array, DType, Error, Result, pool};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, Repeat, each_part, scatter, swap};
 use torchhdf5::Dataset;
@@ -44,39 +45,20 @@ impl Open {
     }
 }
 
-/// Some indices of an axis. `step` counts from the one to the next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Axis {
-    pub start: u64,
-    pub count: usize,
-    pub step: u64,
+/// Which places of a span, counted from its first one, lie within such a range.
+pub fn within(span: Span, range: Range<u64>) -> Range<usize> {
+    let first = |place: u64| (place.saturating_sub(span.start).div_ceil(span.step)).min(span.count as u64) as usize;
+    let (start, end) = (first(range.start), first(range.end));
+    start..end.max(start)
 }
 
-impl Axis {
-    /// All of an axis.
-    pub fn all(len: u64) -> Axis {
-        Axis { start: 0, count: usize::try_from(len).unwrap_or(usize::MAX), step: 1 }
-    }
-
-    fn indices(self) -> impl Iterator<Item = u64> {
-        (0..self.count as u64).map(move |i| self.start + i * self.step)
-    }
-
-    /// Which of the indices lie within such a range.
-    pub fn within(self, range: Range<u64>) -> Range<usize> {
-        let first = |place: u64| (place.saturating_sub(self.start).div_ceil(self.step)).min(self.count as u64) as usize;
-        let (start, end) = (first(range.start), first(range.end));
-        start..end.max(start)
-    }
-
-    /// Some of the indices.
-    pub fn part(self, which: Range<usize>) -> Axis {
-        Axis { start: self.start + which.start as u64 * self.step, count: which.len(), step: self.step }
-    }
+/// Some of the places of a span, counted from its first one.
+pub fn part(span: Span, which: Range<usize>) -> Span {
+    Span { start: span.start + which.start as u64 * span.step, count: which.len(), step: span.step }
 }
 
 /// Samples, polarizations, channels, and bins or parts.
-pub type Part = [Axis; 4];
+pub type Part = [Span; 4];
 
 /// What the numbers become.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +143,7 @@ pub fn read_into(files: &[Open], pieces: &[Piece], numbers: Numbers, out: &mut [
         rest.split_off_mut(..(piece.at - done) * size).expect("the pieces are in order");
         for first in (0..time.count).step_by(at_once) {
             let mut part = piece.part;
-            part[0] = time.part(first..time.count.min(first + at_once));
+            part[0] = self::part(time, first..time.count.min(first + at_once));
             let out = rest.split_off_mut(..len(&part) * size).expect("the pieces fit into the memory");
             jobs.push((open, part, out));
         }
@@ -218,7 +200,7 @@ struct Run {
 }
 
 /// Calls `take` with the samples that are in the same block.
-fn each_run(layout: &Layout, time: Axis, mut take: impl FnMut(Run)) {
+fn each_run(layout: &Layout, time: Span, mut take: impl FnMut(Run)) {
     let mut i = 0;
     while i < time.count {
         let t = time.start + i as u64 * time.step;
@@ -520,7 +502,7 @@ fn one(bytes: &[u8], at: usize, bits: usize, is_big: bool) -> u8 {
 }
 
 /// Calls `take` with places of frames that are read together, and which of the indices are in them.
-fn each_places(frames: &Frames, time: Axis, mut take: impl FnMut(Range<u64>, Range<usize>)) {
+fn each_places(frames: &Frames, time: Span, mut take: impl FnMut(Range<u64>, Range<usize>)) {
     let place = |i: usize| (time.start + i as u64 * time.step) / frames.samples;
     let is_sparse = time.step / frames.samples * frames.threads.len() as u64 * frames.size > GAP;
     let at_once = if is_sparse { 1 } else { time.count };
@@ -535,7 +517,7 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
     let [time, threads, ..] = *part;
     // Each frame has a single thread.
     let mut one = *part;
-    one[1] = Axis { start: 0, count: 1, step: 1 };
+    one[1] = Span { start: 0, count: 1, step: 1 };
     let (thread_len, row) = (len(&one) / time.count, len(part) / time.count);
     let mut done = Ok(());
     each_places(frames, time, |places, indices| {
@@ -554,7 +536,7 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
             }
             for (place, found) in places.zip(found.chunks_exact(frames.threads.len())) {
                 let start = place * frames.samples;
-                let within = time.within(start..start + frames.samples);
+                let within = within(time, start..start + frames.samples);
                 let within = within.start.max(indices.start)..within.end.min(indices.end);
                 if within.is_empty() {
                     continue;
@@ -563,7 +545,7 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
                 let (from, steps) = steps(layout, &one, first, within.len());
                 // The other threads are between two samples.
                 let steps = steps.map(|step| if step.to == thread_len { Step { to: row, ..step } } else { step });
-                for (i, thread) in threads.indices().enumerate() {
+                for (i, thread) in threads.places().enumerate() {
                     let Some(at) = found[thread as usize].and_then(Found::numbers) else {
                         lost.push(Lost { indices: within.clone(), polarization: Some(i) });
                         continue;
@@ -675,14 +657,14 @@ fn scaled(open: &Open, part: &Part, is_weighted: bool, out: &mut [u8]) -> Result
             (Levels::Scales(scales), Blocks::Even { samples, .. }) => {
                 into_floats(numbers, layout.dtype, out);
                 let mut known: Option<(u64, Factors)> = None;
-                for (t, out) in time.indices().zip(out.chunks_exact_mut(row * 4)) {
+                for (t, out) in time.places().zip(out.chunks_exact_mut(row * 4)) {
                     let number = t / samples;
                     if known.as_ref().is_none_or(|(before, _)| *before != number) {
                         known = Some((number, Factors::of(open, scales, number, is_weighted)?));
                     }
                     let factors = &known.as_ref().expect("it was made just now").1;
                     for (polarization, out) in
-                        polarizations.indices().zip(out.chunks_exact_mut(channels.count * bins.count * 4))
+                        polarizations.places().zip(out.chunks_exact_mut(channels.count * bins.count * 4))
                     {
                         let first = polarization * layout.shape[2];
                         scale(out, factors, scales.zero, first, channels, bins.count);
@@ -697,7 +679,7 @@ fn scaled(open: &Open, part: &Part, is_weighted: bool, out: &mut [u8]) -> Result
 }
 
 /// One polarization of a sample. `first` is the place of its first channel among the scales.
-fn scale(out: &mut [u8], factors: &Factors, zero: f32, first: u64, channels: Axis, bins: usize) {
+fn scale(out: &mut [u8], factors: &Factors, zero: f32, first: u64, channels: Span, bins: usize) {
     let pick = |numbers: &Option<Vec<f32>>, i: u64, otherwise| {
         numbers.as_ref().map_or(otherwise, |numbers| numbers[i as usize])
     };
@@ -722,7 +704,7 @@ fn scale(out: &mut [u8], factors: &Factors, zero: f32, first: u64, channels: Axi
         }
         return;
     }
-    for (channel, out) in channels.indices().zip(out.chunks_exact_mut(bins)) {
+    for (channel, out) in channels.places().zip(out.chunks_exact_mut(bins)) {
         let numbers = [
             pick(&factors.scales, first + channel, 1.0),
             pick(&factors.offsets, first + channel, 0.0),

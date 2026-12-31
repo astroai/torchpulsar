@@ -4,8 +4,8 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 and writes, what it promises, and how to build and test it.
 
 - **What it is.** Recordings of pulsars and fast radio bursts into tensors and back, in Rust, and what a search needs
-  after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `8983c4bd`,
-  and on [torchhdf5](https://github.com/astroai/torchhdf5) at `caad73d7` for the files of Breakthrough Listen.
+  after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1bb`,
+  and on [torchhdf5](https://github.com/astroai/torchhdf5) at `a0aba896` for the files of Breakthrough Listen.
 - **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness asks 199 questions about public files
   of SIGPROC and PSRFITS: 234 answers equal the truth, none differs, and one is refused, from a server that cannot
   send parts of a file. It is not on PyPI.
@@ -29,13 +29,14 @@ and writes, what it promises, and how to build and test it.
 - The last block of a raw file keeps its overlap, as in baseband. NSTOT of PSRFITS counts if it ends in the last row.
 - MJD_START of DADA has the part of a second, and UTC_START does not: PICOSECONDS belongs to that one.
 - A new file never takes the shape, type, step or start from a header that somebody gives, but from the arguments.
-
 - Two frames of VDIF can have the same number. The one that is where it should be counts, and otherwise the first one,
   so that every window has the same numbers.
 - `src_raj` and `src_dej` are 123456.7 for 12:34:56.7 in SIGPROC, and hours and degrees in HDF5. `header` has them as
   the file does, and only `create(like=)` changes the one into the other.
 - A file of HDF5 is open twice, once for `bolide_base::files`, which knows when it changes, and once for torchhdf5. What
   the first one keeps cannot have the first one itself.
+- A module can only have one bolide, so `Cargo.toml` names the same commit of it as that of torchhdf5 does. A new one
+  goes to torchhdf5 first. `fuzz/Cargo.toml` names it as well.
 
 ## Open
 
@@ -46,7 +47,6 @@ and writes, what it promises, and how to build and test it.
 3. Frequencies are those of the first row of PSRFITS.
 4. The tests build it on each system. The wheels of `module/wheels.sh` for the Mac, ARM and Windows have not run
    anywhere.
-5. bolide's next commit has the code for indices and devices that is in `src/python/select.rs` and `Goal` here, and
-   `device=` for JAX. torchhdf5 has to name the same commit, so the two move together: torchhdf5 first.
-6. The module has torchhdf5 with all of its codecs, so it went from 1.6 to 5.2 MB, and building it needs a compiler for
+5. Nobody has read to a GPU with JAX. A second device of the CPU stands for one in the tests.
+6. The module has torchhdf5 with all of its codecs, so it went from 1.6 to 5.4 MB, and building it needs a compiler for
    C. torchhdf5 is only for processors with the lowest byte first.

@@ -4,15 +4,14 @@
 //!
 //! ```no_run
 //! use torchpulsar::file::File;
-//! use torchpulsar::read::{Axis, Numbers, read};
+//! use torchpulsar::read::{Numbers, Span, read};
 //!
 //! let file = File::at("search.fil");
 //! let array = file.with(|open| {
 //!     // 4096 samples of all channels.
-//!     let all = |len: u64| Axis { start: 0, count: len as usize, step: 1 };
-//!     let [_, polarizations, channels, bins] = open.layout.shape.map(all);
-//!     let part = [Axis { start: 1000, count: 4096, step: 1 }, polarizations, channels, bins];
-//!     let shape = part.map(|axis| axis.count);
+//!     let [_, polarizations, channels, bins] = open.layout.shape.map(Span::all);
+//!     let part = [Span { start: 1000, count: 4096, step: 1 }, polarizations, channels, bins];
+//!     let shape = part.map(|span| span.count);
 //!     read(open, &[part], &shape[..3], Numbers::Raw)
 //! })?;
 //! # Ok::<_, bolide_base::Error>(())

@@ -8,7 +8,7 @@ import torch
 from torch.autograd import gradcheck, gradgradcheck
 
 import torchpulsar
-from files import filterbank, numbers
+from files import DEVICES, filterbank, numbers
 from torchpulsar import ops
 
 FREQUENCIES = torch.linspace(1500, 1200, 32, dtype=torch.float64)
@@ -16,8 +16,6 @@ STEP = 1e-3
 
 # These tensors are small, and several tests can run at the same time.
 torch.set_num_threads(1)
-
-DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available() + ["mps"] * torch.backends.mps.is_available()
 
 
 def pulses(dm, samples=2000, start=300.0, width=4.0, frequencies=FREQUENCIES, dtype=torch.float64):

@@ -1,55 +1,25 @@
 //! The classes for Python.
 
-mod select;
 mod shifts;
 mod write;
 
 use bolide_base::file::Bytes;
-use bolide_base::python::Library;
-use bolide_base::recent;
-use bolide_base::{Array, Error};
+use bolide_base::python::index::Selection;
+use bolide_base::python::{Goal, Library};
+use bolide_base::{Error, recent};
 use bolide_far::python::{Given, away};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyTuple};
 
 use crate::file::File as Source;
 use crate::header::{Header, Value};
 use crate::layout::Last;
-use crate::read::{Axis, Numbers, Part};
+use crate::read::{Numbers, Part, Span};
 use crate::recording::Recording;
-use select::Selection;
 
-/// What tensors are made, and where.
-struct Goal {
-    library: Library,
-    /// A device of PyTorch, if it is not the memory of this computer.
-    device: Option<Py<PyAny>>,
-}
-
-impl Goal {
-    fn new(library: Library, device: Option<Bound<'_, PyAny>>) -> PyResult<Goal> {
-        let Some(device) = device else { return Ok(Goal { library, device: None }) };
-        if library != Library::PyTorch {
-            return Err(PyTypeError::new_err(
-                "device is for tensors of PyTorch. jax.device_put brings arrays of JAX to a GPU",
-            ));
-        }
-        let device = device.py().import("torch")?.getattr("device")?.call1((device,))?;
-        let is_here = device.getattr("type")?.extract::<String>()? == "cpu";
-        Ok(Goal { library, device: (!is_here).then(|| device.unbind()) })
-    }
-
-    fn give<'py>(&self, py: Python<'py>, array: Array) -> PyResult<Bound<'py, PyAny>> {
-        match &self.device {
-            Some(device) => array.into_torch_on(device.bind(py)),
-            None => array.into_python(py, self.library),
-        }
-    }
-}
-
-/// A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]` reads these
-/// samples.
+/// A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]` reads
+/// these samples.
 ///
 /// Its axes are samples, polarizations and channels. Folded data have subintegrations instead of samples, and the bins
 /// of the pulse as a last axis. For voltages with two parts, the last axis has the real and the imaginary one.
@@ -90,8 +60,10 @@ impl File {
     }
 
     fn get<'py>(&self, py: Python<'py>, wanted: Selection, numbers: Numbers) -> PyResult<Bound<'py, PyAny>> {
-        let last = Axis::all(if self.is_complex(numbers) { 2 } else { 1 });
-        let parts = wanted.boxes.iter().map(|axes| [axes[0], axes[1], axes[2], axes.get(3).copied().unwrap_or(last)]);
+        // Nobody wants to hear after a long read that there are no such numbers there.
+        self.goal.check(py, numbers.dtype(&self.recording.layout))?;
+        let last = Span::all(if self.is_complex(numbers) { 2 } else { 1 });
+        let parts = wanted.boxes.iter().map(|spans| [spans[0], spans[1], spans[2], *spans.get(3).unwrap_or(&last)]);
         let parts: Vec<Part> = parts.collect();
         let array = away(py, || self.recording.read(&parts, &wanted.shape, numbers))?;
         self.goal.give(py, array)
@@ -217,7 +189,7 @@ impl File {
     fn crops<'py>(
         &self,
         starts: &Bound<'py, PyAny>,
-        size: Vec<u64>,
+        size: Vec<usize>,
         scaled: bool,
         weighted: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -246,10 +218,19 @@ impl File {
     }
 
     /// A column of the table SUBINT of PSRFITS, such as "DAT_WTS" or "OFFS_SUB", with a row for each of its rows. Of
-    /// several files, it has the rows of all.
-    fn column<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+    /// several files, it has the rows of all. Many columns have 64 bits, which the GPU of a Mac does not take, and JAX
+    /// only with a setting: `library` and `device` are for this column alone.
+    #[pyo3(signature = (name, *, library=None, device=None))]
+    fn column<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        library: Option<Library>,
+        device: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let goal = self.goal.or(library, device)?;
         let array = away(py, || self.recording.column(&name))?;
-        self.goal.give(py, array)
+        goal.give(py, array)
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -266,8 +247,8 @@ impl File {
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let open = py.import("torchpulsar._native")?.getattr("open")?;
-        let device = self.goal.device.as_ref().map(|device| device.bind(py).str()).transpose()?;
-        (open, (&self.source, self.goal.library.name(), device, self.gaps).into_pyobject(py)?).into_pyobject(py)
+        let (library, device) = self.goal.names(py)?;
+        (open, (&self.source, library, device, self.gaps).into_pyobject(py)?).into_pyobject(py)
     }
 }
 
@@ -303,10 +284,10 @@ impl Blocks {
         let start = self.next;
         let end = start.saturating_add(self.size).min(self.stop);
         let lens = file.lens(self.numbers);
-        let mut axes: Vec<Axis> = lens.iter().map(|len| Axis::all(*len)).collect();
-        axes[0] = Axis { start, count: (end - start) as usize, step: 1 };
-        let shape = axes.iter().map(|axis| axis.count).collect();
-        let tensor = file.get(py, Selection { boxes: vec![axes], shape }, self.numbers)?;
+        let mut spans: Vec<Span> = lens.iter().map(|len| Span::all(*len)).collect();
+        spans[0] = Span { start, count: (end - start) as usize, step: 1 };
+        let shape = spans.iter().map(|span| span.count).collect();
+        let tensor = file.get(py, Selection { boxes: vec![spans], shape }, self.numbers)?;
         self.next = if end == self.stop { end } else { end - self.overlap };
         Ok(Some((start, tensor)))
     }
@@ -319,8 +300,8 @@ fn many<'py>(source: &Bound<'py, PyAny>) -> PyResult<Option<Vec<Bound<'py, PyAny
 }
 
 /// Open a path, an address such as "https://…" or "s3://…", a file that is open in Python, or bytes. `library` says
-/// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch can have
-/// them on another `device`.
+/// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch and JAX can
+/// have them on another `device`, such as "cuda:1". JAX also takes one of `jax.devices()` or a sharding.
 ///
 /// A list of them is one recording. The dates in the headers say in which order they are, and no sample may be missing
 /// between them. With `gaps`, some may be, and these are 0.

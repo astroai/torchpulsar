@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 remote = ["fsspec[http]"]
-test = ["astropy", "baseband", "fsspec", "h5py", "hdf5plugin", "numpy", "pytest", "sigpyproc", "torch"]
+test = ["astropy", "baseband", "fsspec", "h5py", "hdf5plugin", "jax", "numpy", "pytest", "sigpyproc", "torch"]
 
 [tool.maturin]
 manifest-path = "module/Cargo.toml"

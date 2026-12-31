@@ -88,11 +88,11 @@ fn moment_of(start: &Bound<'_, PyAny>) -> PyResult<Moment> {
 
 /// The memory of a tensor, which can be on another device.
 fn view_of(numbers: &Bound<'_, PyAny>, name: &'static str) -> PyResult<View> {
-    if numbers.hasattr("detach")? {
-        let numbers = numbers.call_method0("detach")?.call_method0("cpu")?;
-        return View::of_argument(&numbers, name);
+    match View::of_argument(numbers, name) {
+        // It is a tensor, but not in this memory, or PyTorch keeps it for its gradient.
+        Err(error) if !error.is_instance_of::<PyTypeError>(numbers.py()) => View::fetch(numbers),
+        answer => answer,
     }
-    View::of_argument(numbers, name)
 }
 
 /// The bytes of a tensor as if it were contiguous.

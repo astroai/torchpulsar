@@ -8,6 +8,8 @@ import numpy as np
 import torch
 from astropy.io import fits
 
+DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available() + ["mps"] * torch.backends.mps.is_available()
+
 
 def numbers(shape, bits, seed=0, signed=False):
     random = np.random.default_rng(seed)

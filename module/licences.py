@@ -23,11 +23,12 @@ FILES = {
     "BSD-3-Clause": ["LICENSE"],
     "bzip2-1.0.6": ["LICENSE"],
 }
-# Two packages bring a library in C along, which has a licence of its own, and one has another name for the file.
+# Two packages bring a library in C along, which has a licence of its own, and others have another name for the file.
 MORE = {
     "libdeflate-sys": ["LICENSE", "libdeflate/COPYING"],
     "saphyr-parser": ["LICENSE"],
     "snap": ["COPYING"],
+    "twox-hash": ["LICENSE.txt"],
     "windows-link": ["license-mit"],
     "windows-sys": ["license-mit"],
     "zstd-sys": ["LICENSE", "LICENSE.BSD-3-Clause", "zstd/LICENSE"],
