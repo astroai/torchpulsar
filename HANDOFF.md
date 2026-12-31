@@ -5,9 +5,9 @@ and writes, what it promises, and how to build and test it.
 
 - **What it is.** Recordings of pulsars and fast radio bursts into tensors and back, in Rust, and what a search needs
   after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `8983c4bd`.
-- **State.** Its tests pass on Linux. io-harness asks 199 questions about public files of SIGPROC and PSRFITS: 234
-  answers equal the truth, none differs, and one is refused, from a server that cannot send parts of a file. It is not
-  on PyPI.
+- **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness asks 199 questions about public files
+  of SIGPROC and PSRFITS: 234 answers equal the truth, none differs, and one is refused, from a server that cannot
+  send parts of a file. It is not on PyPI.
 
 ## Where things are
 
@@ -30,10 +30,12 @@ and writes, what it promises, and how to build and test it.
 
 ## Open
 
-1. Nobody has run `ops` on a GPU. The tests do so by themselves where there is one.
+1. Nobody has run `ops` on a GPU of NVIDIA. Where there is a GPU, seven tests use it by themselves, for dedispersion,
+   `DMTransform` and folding, and they pass on that of GitHub's Mac. The other functions run on the CPU only there.
 2. It does not read HDF5 of Breakthrough Listen, which would need torchhdf5, Mark 4 and Mark 5B, folded files of SIGPROC
    or time series of PRESTO. It does not write VDIF or folded pulses. `ops` has no version for JAX.
 3. Frequencies are those of the first row of PSRFITS.
-4. The wheels for the Mac, ARM and Windows have not run anywhere.
+4. The tests build it on each system. The wheels of `module/wheels.sh` for the Mac, ARM and Windows have not run
+   anywhere.
 5. bolide's next commit has the code for indices and devices that is in `src/python/select.rs` and `Goal` here, and
    `device=` for JAX. torchpulsar can move to it alone, because no other library is compiled into the same module.

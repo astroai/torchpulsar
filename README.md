@@ -113,8 +113,8 @@ Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a 
 ## What it does not do
 
 It does not read Breakthrough Listen's HDF5, Mark 4 and Mark 5B, folded files of SIGPROC, or time series of PRESTO, and
-it does not write VDIF or folded pulses. Frequencies are those of the first row of PSRFITS. Nobody has run `ops` on a
-real GPU yet: the tests take the same path on the CPU.
+it does not write VDIF or folded pulses. Frequencies are those of the first row of PSRFITS. The tests run
+dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has run `ops` on one of NVIDIA yet.
 
 ## Install and develop
 
