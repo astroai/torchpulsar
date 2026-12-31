@@ -194,7 +194,7 @@ pub fn to_sigproc(header: &Header) -> Vec<(String, Value)> {
         let seconds = (seconds * 1e6).round() / 1e6;
         let (whole, minutes) = ((seconds / 3600.0).trunc(), (seconds % 3600.0 / 60.0).trunc());
         let packed = whole * 1e4 + minutes * 100.0 + seconds % 60.0;
-        (!parts.is_empty()).then(|| Value::Float(if is_negative { -packed } else { packed }))
+        (!parts.is_empty()).then_some(Value::Float(if is_negative { -packed } else { packed }))
     };
     let mut all = with_places(header, place);
     all.retain(|(name, _)| sigproc::knows(name));
