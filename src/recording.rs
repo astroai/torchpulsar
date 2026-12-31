@@ -8,6 +8,7 @@ use bolide_base::steady::filled;
 use bolide_base::{Array, Error, Result};
 
 use crate::file::{File, with_all};
+use crate::formats::psrfits;
 use crate::layout::{Blocks, Layout};
 use crate::read::{self, Numbers, Part, Piece, Span, len, read_into};
 
@@ -193,6 +194,17 @@ impl Recording {
             return Ok(());
         }
         Err(Error::File("this is another recording since it was opened. Open it again".into()))
+    }
+
+    /// All tables of PSRFITS but the one with the numbers, as the first file has them.
+    pub fn tables(&self) -> Result<Vec<u8>> {
+        self.parts[0].file.with(|open| psrfits::tables_of(&*open.origin).map_err(|error| open.at(error)))
+    }
+
+    /// The columns of the table SUBINT that have numbers, by their names.
+    pub fn columns(&self) -> Vec<&str> {
+        let columns = self.layout.table.iter().flat_map(|table| &table.columns);
+        columns.filter(|column| column.numbers().is_some()).map(|column| &*column.name).collect()
     }
 
     /// A column of the table SUBINT, with the rows of all files.

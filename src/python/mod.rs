@@ -231,6 +231,12 @@ impl File {
         Ok(Blocks { file: slf.unbind(), next: start, stop, size, overlap, numbers: numbers_of(scaled, weighted) })
     }
 
+    /// The columns of the table SUBINT of PSRFITS that `column` can read, by their names.
+    #[getter]
+    fn columns(&self) -> Vec<&str> {
+        self.recording.columns()
+    }
+
     /// A column of the table SUBINT of PSRFITS, such as "DAT_WTS" or "OFFS_SUB", with a row for each of its rows. Of
     /// several files, it has the rows of all. Many columns have 64 bits, which the GPU of a Mac does not take, and JAX
     /// only with a setting: `library` and `device` are for this column alone.

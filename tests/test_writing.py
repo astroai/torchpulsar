@@ -200,6 +200,112 @@ def test_presto_as_sigpyproc_does(tmp_path):
     assert file.header["DM"] == 12.5 and file.start[1] == pytest.approx(START[1], abs=1e-5)
 
 
+def test_folded_pulses(tmp_path):
+    profiles = torch.randn(6, 2, 16, 64) * torch.rand(6, 2, 16, 1) * 9 + 100
+    path, codes = tmp_path / "a.ar", ops.quantize(profiles, 16, sigmas=None, dim=-1, signed=True)
+    weights = torch.randint(0, 2, (6, 16)).float()
+    middles, periods = torch.arange(6).double() * 10 + 5.01, 0.0893 + torch.arange(6).double() * 1e-9
+    known_ = known(16) | {"step": 10.0, "period": 0.0893, "header": {"SRC_NAME": "X"}}
+    torchpulsar.write(path, profiles, subint_header={"DM": 56.7}, **known_)
+    file = torchpulsar.open(path)
+    same(file[...], profiles.numpy())
+    assert (file.dtype, file.step, file.start, file.header["OBS_MODE"]) == ("float32", None, START, "PSR")
+    assert file.columns[:3] == ["TSUBINT", "PERIOD", "OFFS_SUB"] and file.subint_header["DM"] == 56.7
+    assert (file.column("OFFS_SUB")[:, 0] == torch.arange(6) * 10 + 5).all() and (file.column("PERIOD") == 0.0893).all()
+    # Some at a time, with all that belongs to a row.
+    beside = dict(zip(("scale", "offset", "weights"), (*codes[1:], weights), strict=True))
+    with torchpulsar.create(tmp_path / "b.fits", **known_) as writer:
+        for some in (slice(0, 1), slice(1, 5), slice(5, 6)):
+            columns = {"OFFS_SUB": middles[some], "PERIOD": periods[some], "TEL_AZ": weights[some, 0] + 7}
+            writer.write(codes[0][some], columns=columns, **{name: x[some] for name, x in beside.items()})
+    other = torchpulsar.open(tmp_path / "b.fits")
+    same(other[...], codes[0].numpy())
+    assert (other.read(scaled=True) - profiles).abs().max() < 1e-3
+    assert torch.equal(other.read(weighted=True)[..., 0], other.read(scaled=True)[..., 0] * weights[:, None])
+    assert torch.equal(other.column("OFFS_SUB")[:, 0], middles) and torch.equal(other.column("PERIOD")[:, 0], periods)
+    assert torch.equal(other.column("tel_az")[:, 0], weights[:, 0] + 7)
+    with fits.open(tmp_path / "b.fits") as opened:
+        opened.verify("exception")
+        table = opened["SUBINT"]
+        assert table.data["DATA"].shape == (6, 2, 16, 64) and np.array_equal(table.data["DATA"], codes[0])
+        header = {"NBIN": 64, "NBIN_PRD": 64, "NSBLK": 1, "NBITS": 1, "NSTOT": 1, "NPOL": 2, "POL_TYPE": "AABB"}
+        assert header.items() <= dict(table.header).items() and table.header["TBIN"] == 0.0893 / 64
+
+
+def test_like_folded_pulses(tmp_path):
+    # What they were folded with stays with them, and the history gets another row.
+    profiles = torch.randn(3, 4, 8, 32)
+    more = known(8) | {"step": 10.0, "period": 0.1, "header": {"OBS_MODE": "CAL", "OBSFREQ": 1.0}}
+    torchpulsar.write(tmp_path / "a.ar", profiles, subint_header={"PHS_OFFS": 0.25, "POL_TYPE": "XXYYCRCI"}, **more)
+    names = {"DATE_PRO": "24A", "PROC_CMD": "80A", "POL_TYPE": "8A", "NSUB": "1I", "NPOL": "1I", "NBIN": "1I"}
+    names |= {"TBIN": "1D", "CTR_FREQ": "1D", "NCHAN": "1J", "DEDISP": "1I"}
+    old = ["2020-01-01T00:00:00", "fold", "XXYYCRCI", 3, 4, 32, 0.1 / 32, 1e3, 8, 1]
+    history = [fits.Column(name, kind, array=[x]) for (name, kind), x in zip(names.items(), old, strict=True)]
+    with fits.open(tmp_path / "a.ar") as opened:
+        opened.insert(1, fits.BinTableHDU.from_columns(history, name="HISTORY"))
+        opened.insert(
+            2, fits.BinTableHDU.from_columns([fits.Column("PARAM", "128A", array=["F0 10"])], name="PSRPARAM")
+        )
+        opened.append(fits.ImageHDU(np.arange(5), name="LAST"))
+        opened.writeto(tmp_path / "b.ar")
+    file = torchpulsar.open(tmp_path / "b.ar")
+    columns = {name: file.column(name) for name in file.columns if name != "DATA" and not name.startswith("DAT_")}
+    assert list(columns) == ["TSUBINT", "PERIOD", "OFFS_SUB"]
+    torchpulsar.write(tmp_path / "c.ar", file[:], like=file, columns=columns)
+    same(torchpulsar.open(tmp_path / "c.ar")[...], profiles.numpy())
+    less = profiles[:2, :1, :4].reshape(2, 1, 4, 8, 4).mean(-1)
+    torchpulsar.write(tmp_path / "d.ar", less, like=file, frequencies=file.frequencies[:4], step=5.0)
+    with fits.open(tmp_path / "c.ar") as same_, fits.open(tmp_path / "d.ar") as other:
+        for opened, shape in ((same_, (3, 4, 8, 32)), (other, (2, 1, 4, 8))):
+            opened.verify("exception")
+            assert [one.name for one in opened] == ["PRIMARY", "HISTORY", "PSRPARAM", "LAST", "SUBINT"]
+            assert opened["PSRPARAM"].data["PARAM"][0] == "F0 10" and opened["LAST"].data.tolist() == [0, 1, 2, 3, 4]
+            rows = opened["HISTORY"].data
+            assert tuple(rows[0]) == tuple(old) and rows["PROC_CMD"].tolist() == ["fold", "torchpulsar"]
+            assert tuple(int(rows[name][1]) for name in ("NSUB", "NPOL", "NCHAN", "NBIN")) == shape
+            assert rows["TBIN"][1] == pytest.approx(0.1 / shape[3]) and rows["DEDISP"][1] == 1
+            assert opened[0].header["OBS_MODE"] == "CAL"
+        assert same_["HISTORY"].data["CTR_FREQ"][1] == 1e3 and same_[0].header["OBSFREQ"] == file.header["OBSFREQ"]
+        assert other["HISTORY"].data["CTR_FREQ"][1] == other[0].header["OBSFREQ"] == 1499.25
+        assert [one["SUBINT"].header["POL_TYPE"] for one in (same_, other)] == ["XXYYCRCI", "AA+BB"]
+        assert [one["SUBINT"].header["PHS_OFFS"] for one in (same_, other)] == [0.25, 0]
+    # A search is not like them, and has none of that.
+    torchpulsar.write(tmp_path / "a.sf", profiles[..., 0], like=file, step=1e-3)
+    search = torchpulsar.open(tmp_path / "a.sf")
+    assert search.shape == (3, 4, 8) and search.step == 1e-3 and search.header["OBS_MODE"] == "SEARCH"
+
+
+def test_columns_of_a_search(tmp_path):
+    x, azimuth = torch.randint(0, 200, (100, 1, 8), dtype=torch.uint8), torch.arange(5).float()
+    with torchpulsar.create(tmp_path / "a.sf", block=20, **known(8)) as writer:
+        writer.write(x[:40], columns={"TEL_AZ": azimuth[:2]}, scale=torch.ones(2, 8))
+        with pytest.raises(ValueError, match="5 rows"):
+            writer.write(x, columns={"TEL_AZ": azimuth[:3]})
+        writer.write(x[40:90], columns={"TEL_AZ": azimuth[2:5]}, scale=torch.arange(24.0).reshape(3, 8))
+        writer.write(x[90:], columns={"TEL_AZ": azimuth[4:]}, scale=torch.arange(16.0, 24))
+    file = torchpulsar.open(tmp_path / "a.sf")
+    same(file[...], x.numpy())
+    assert torch.equal(file.column("TEL_AZ")[:, 0], azimuth)
+    assert file.column("DAT_SCL")[:, 0].tolist() == [1, 1, 0, 8, 16]
+    for columns, text in [
+        ({"DATA": azimuth}, "one more column"),
+        ({"A B": azimuth}, "one more column"),
+        ({"A": azimuth, "a": azimuth}, "one more column"),
+        ({"A": azimuth[:4]}, "5 rows"),
+        ({"OFFS_SUB": azimuth.int()}, "float64"),
+        ({"A": azimuth > 1}, "bool"),
+    ]:
+        with pytest.raises(ValueError, match=text):
+            torchpulsar.write(tmp_path / "b.sf", x, block=20, columns=columns, **known(8))
+    with pytest.raises(ValueError, match="same columns"), torchpulsar.create(tmp_path / "b.sf", **known(8)) as writer:
+        writer.write(x, columns={"A": torch.ones(1)})
+        writer.write(x)
+    with pytest.raises(ValueError, match="no column B"), torchpulsar.create(tmp_path / "b.sf", **known(8)) as writer:
+        writer.write(x)
+        writer.write(x, columns={"B": torch.ones(1)})
+    assert [path.name for path in tmp_path.iterdir()] == ["a.sf"]
+
+
 def test_like_a_file_of_another_format(tmp_path):
     array = numbers((4096, 1, 32), 2)
     (tmp_path / "a.fil").write_bytes(filterbank(array, 2, tstart=59000.5))
@@ -264,6 +370,12 @@ def test_what_does_not_fit_is_refused(tmp_path):
         ({"format": "psrfits", "header": {"TELESCOP": "é"}}, x, ValueError, "ASCII"),
         ({"format": "psrfits", "block": 0}, x, ValueError, "0 samples"),
         ({"format": "guppi"}, x, NotImplementedError, "uint8"),
+        ({"format": "psrfits"}, x[..., None].float(), ValueError, "period"),
+        ({"format": "psrfits", "period": -1.0}, x[..., None].float(), ValueError, "period of more than 0"),
+        ({"format": "psrfits", "period": 1.0}, x[..., None], NotImplementedError, "int16 or float32"),
+        ({"format": "psrfits", "period": 1.0, "step": None}, x[..., None].float(), ValueError, "subintegration"),
+        ({"period": 1.0}, x, ValueError, "only PSRFITS has folded"),
+        ({"columns": {"A": torch.ones(1)}}, x, ValueError, "only PSRFITS has scales"),
         ({"format": "presto"}, x.float(), NotImplementedError, "a single channel"),
         ({"format": "presto"}, x[..., :1], NotImplementedError, "uint8"),
         ({"format": "presto", "header": {"X": 1}}, x[..., :1].float(), ValueError, "X"),
@@ -276,7 +388,7 @@ def test_what_does_not_fit_is_refused(tmp_path):
         assert not list(tmp_path.iterdir()), more
     with pytest.raises(ValueError, match="only PSRFITS has scales"):
         torchpulsar.write(path, x, scale=torch.ones(8), **settings)
-    with pytest.raises(ValueError, match="need 8 numbers"):
+    with pytest.raises(ValueError, match="needs 8 numbers"):
         torchpulsar.write(tmp_path / "a.sf", x, scale=torch.ones(9), **settings)
     # A raw file has only complete blocks.
     with pytest.raises(ValueError, match="only 1 of 3 samples"):

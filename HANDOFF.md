@@ -6,15 +6,20 @@ and writes, what it promises, and how to build and test it.
 - **What it is.** Recordings of pulsars and fast radio bursts into tensors and back, in Rust, and what a search needs
   after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `8ca5861c`,
   and on [torchhdf5](https://github.com/astroai/torchhdf5) at `dcc4d014` for the files of Breakthrough Listen.
-- **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness asks 199 questions about public files
-  of SIGPROC and PSRFITS: 234 answers equal the truth, none differs, and one is refused, from a server that cannot
-  send parts of a file. It is not on PyPI.
+- **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness has asked 199 questions about
+  public files, and then about 65 more files: no answer was wrong. It is not on PyPI.
+- **Real files.** Parkes: the [CSIRO Data Access Portal](https://data.csiro.au) gives links for single files. The Long
+  Wavelength Array: [PRESTO and PSRFITS files](https://lda10g.alliance.unm.edu/PulsarArchive/) of the same recordings.
+  Breakthrough Listen: [Voyager 1](http://blpd0.ssl.berkeley.edu/Voyager_data/). To compare folded files, conda-forge
+  has PSRCHIVE with its Python module.
 
 ## Where things are
 
 - `src/formats/` has a file for each format, with a function that makes a `Layout` of its header, and one that makes the
   header of a new file. `src/layout.rs` says what a `Layout` can be: every format is one of its four kinds of blocks.
   `hdf5.rs` also reads and writes the numbers, because only torchhdf5 knows where chunks are and how they are packed.
+- `src/frames.rs` finds the frames of VDIF, Mark 5B and Mark 4 by their dates and numbers, also if some are lost, late
+  or twice. The three formats only say how to read a header and how to unpack.
 - `src/read.rs` reads a box of one file. `src/recording.rs` puts several files together by their dates, and
   `src/write.rs` writes. None of them knows a format by its name, but for what only PSRFITS and HDF5 have.
 - `src/shifts.rs` adds up shifted channels for many dispersion measures. It joins neighbouring channels as long as their
@@ -24,6 +29,22 @@ and writes, what it promises, and how to build and test it.
 ## Decisions that are not obvious
 
 - PSRFITS with 2 bits has the numbers 0 to 3, as in PRESTO. dspsr and sigpyproc take them for fixed levels.
+- The 2-bit voltages of Breakthrough Listen were packed after they were recorded, and PKTSIZE and PKTIDX still are those
+  of the 8 bits before. baseband and blimpy get a wrong start time or wrong gaps there, and blimpy also wrong
+  numbers for the first polarization.
+- Older PSRFITS files from Parkes have OBS_MODE `SRCH`, a column of type X, NCH_FILE and TSAMP in place of NCHAN and
+  TBIN, or a ZERO_OFF with the other sign. All of these are read, and `tests/test_recordings.py` has them.
+- Folded PSRFITS files written `like` another keep all of its tables, and its HISTORY gets a row for the new shape:
+  PSRCHIVE takes the shape of files before version 3 from there. OFFS_SUB and PERIOD only come along as `columns`,
+  because nobody can know whether they still are true.
+- The channels of Mark 4 are in the order of baseband: by headstack, then odd before even tracks. The samples that its
+  headers took the place of are lost, so `gaps()` has them, and reading them without `scaled` is an error.
+- Mark 5B has the levels of baseband, whose codes are not in the order of size. Without `scaled`, the numbers are as in
+  the file.
+- VDIF is written with EDV 1, which has the width of the channels, if that is a whole number of kHz, and otherwise with
+  EDV 0. Frames have up to 8192 bytes, and a second always has a whole number of them.
+- A time series of PRESTO is found by its name, because `.dat` has no header. A `.dat` without `.inf` beside it can be
+  any other format.
 - An NPOL of 2 in a raw file is two polarizations, as in rawspec. baseband takes it for the two parts of one.
 - DADA without ORDER has its polarizations next to each other (`TFP`), as in dspsr. baseband has its channels there.
 - The last block of a raw file keeps its overlap, as in baseband. NSTOT of PSRFITS counts if it ends in the last row.
@@ -42,8 +63,9 @@ and writes, what it promises, and how to build and test it.
 
 1. Nobody has run `ops` on a GPU of NVIDIA. Where there is a GPU, seven tests use it by themselves, for dedispersion,
    `DMTransform` and folding, and they pass on that of GitHub's Mac. The other functions run on the CPU only there.
-2. It does not read Mark 4 and Mark 5B, folded files of SIGPROC or time series of PRESTO. It does not write VDIF or
-   folded pulses. `ops` has no version for JAX.
+2. It does not read folded files of SIGPROC, `.pfd` of PRESTO, the TIMER files of PSRCHIVE (`.ar` from before PSRFITS),
+   the `.hdr` and `.dat` of the Parkes multibeam surveys, or GSB. It does not write Mark 4 or Mark 5B. `ops` has no
+   version for JAX.
 3. Frequencies are those of the first row of PSRFITS.
 4. The tests build it on each system. The wheels of `module/wheels.sh` for the Mac, ARM and Windows have not run
    anywhere.

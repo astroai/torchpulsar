@@ -7,7 +7,7 @@ import torch
 from astropy.io import fits
 
 import torchpulsar
-from files import filterbank, numbers, psrfits, same, windows
+from files import INF, filterbank, numbers, psrfits, same, windows
 
 KINDS = [(1, False), (2, False), (4, False), (8, False), (8, True), (16, False), (16, True), (32, False)]
 
@@ -63,46 +63,19 @@ def test_folded(tmp_path, bits):
 
 
 def test_searches_of_older_files(tmp_path):
-    # These have another name for a search, the other sign of the offset, and a column of bits.
+    # These have another name for a search, the other sign of the offset, a column of bits, or other names of values.
     array = numbers((4 * 64, 1, 32), 2)
     scales, offsets, _ = psrfits(tmp_path / "a.sf", array, 2, 4, mode="SRCH", zero=-1.5)
     old = (tmp_path / "a.sf").read_bytes()
     assert old.count(b"'512B    '") == 1
-    for data in (old, old.replace(b"'512B    '", b"'4096X   '")):
+    renamed = old.replace(b"NCHAN   =", b"NCH_FILE=").replace(b"TBIN    =", b"TSAMP   =")
+    for data in (old, old.replace(b"'512B    '", b"'4096X   '"), renamed):
         file = torchpulsar.open(data)
         assert file.shape == array.shape and file.step == 1e-3
         row = np.arange(len(array)) // 64
         wanted = (array.astype("f8") - 1.5) * scales[row][:, None] + offsets[row][:, None]
         for index in windows(file, array, 10):
             same(file.read(index, scaled=True), wanted[index].astype("f4"))
-
-
-#: From an archive of the Long Wavelength Array, but with fewer samples.
-INF = """ Data file name without suffix          =  drx_60319_DM9.183020_topo
- Telescope used                         =  LWA
- Instrument used                        =  DRX
- Object being observed                  =  B1112+50
- J2000 Right Ascension (hh:mm:ss.ssss)  =  11:15:38.4000
- J2000 Declination     (dd:mm:ss.ssss)  =  50:30:12.3000
- Data observed by                       =  a = b
- Epoch of observation (MJD)             =  60319.444186337293104
- Barycentered?           (1 yes, 0 no)  =  0
- Number of bins in the time series      =  1000
- Width of each time series bin (sec)    =  5.22448979591837e-05
- Any breaks in the data? (1 yes, 0 no)  =  1
- On/Off bin pair #  1                   =  0          , 899
- On/Off bin pair #  2                   =  999        , 999
- Type of observation (EM band)          =  Radio
- Beam diameter (arcsec)                 =  0
- Dispersion measure (cm-3 pc)           =  9.18302
- Central freq of low channel (Mhz)      =  25.2999999745
- Total bandwidth (Mhz)                  =  19.6
- Number of channels                     =  1024
- Channel bandwidth (Mhz)                =  0.019140625
- Data analyzed by                       =  pulsar
- Any additional notes:
-    2 polns were summed.  Samples have 8 bits.
-"""
 
 
 def test_time_series_of_presto(tmp_path):

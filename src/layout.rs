@@ -24,6 +24,11 @@ pub struct Column {
 }
 
 impl Column {
+    /// The numbers it has, if they are plain ones.
+    pub fn numbers(&self) -> Option<DType> {
+        self.dtype().filter(|_| !self.is_scaled)
+    }
+
     pub fn dtype(&self) -> Option<DType> {
         Some(match self.kind {
             b'B' => DType::UInt8,
@@ -247,7 +252,7 @@ impl Format {
     pub fn of(name: &str) -> Option<Format> {
         Some(match &*name.to_ascii_lowercase() {
             "sigproc" | "fil" | "tim" => Format::Sigproc,
-            "psrfits" | "fits" | "sf" => Format::Psrfits,
+            "psrfits" | "fits" | "sf" | "rf" | "cf" | "ar" => Format::Psrfits,
             "guppi" | "raw" => Format::Guppi,
             "dada" => Format::Dada,
             "vdif" => Format::Vdif,

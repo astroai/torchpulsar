@@ -84,9 +84,12 @@ pub fn series_of(text: &str) -> Option<Series> {
 /// A date whose digits behind the point are more than a single number can have.
 fn moment_of(text: &str) -> Option<Moment> {
     let (day, part) = text.split_once('.').unwrap_or((text, "0"));
+    if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     let (day, fraction): (i64, f64) = (day.trim().parse().ok()?, format!("0.{part}").parse().ok()?);
     let error = 0.5 * 0.1f64.powi(part.len().min(300) as i32) * DAY;
-    (day > 0).then(|| Moment { error, ..Moment::of(day, fraction * DAY) })
+    (1..10_000_000).contains(&day).then(|| Moment { error, ..Moment::of(day, fraction * DAY) })
 }
 
 /// The middle of all channels that were added up, and their width together.

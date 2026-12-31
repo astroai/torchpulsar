@@ -11,6 +11,34 @@ from astropy.io import fits
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available() + ["mps"] * torch.backends.mps.is_available()
 
 
+#: From an archive of the Long Wavelength Array, but with fewer samples.
+INF = """ Data file name without suffix          =  drx_60319_DM9.183020_topo
+ Telescope used                         =  LWA
+ Instrument used                        =  DRX
+ Object being observed                  =  B1112+50
+ J2000 Right Ascension (hh:mm:ss.ssss)  =  11:15:38.4000
+ J2000 Declination     (dd:mm:ss.ssss)  =  50:30:12.3000
+ Data observed by                       =  a = b
+ Epoch of observation (MJD)             =  60319.444186337293104
+ Barycentered?           (1 yes, 0 no)  =  0
+ Number of bins in the time series      =  1000
+ Width of each time series bin (sec)    =  5.22448979591837e-05
+ Any breaks in the data? (1 yes, 0 no)  =  1
+ On/Off bin pair #  1                   =  0          , 899
+ On/Off bin pair #  2                   =  999        , 999
+ Type of observation (EM band)          =  Radio
+ Beam diameter (arcsec)                 =  0
+ Dispersion measure (cm-3 pc)           =  9.18302
+ Central freq of low channel (Mhz)      =  25.2999999745
+ Total bandwidth (Mhz)                  =  19.6
+ Number of channels                     =  1024
+ Channel bandwidth (Mhz)                =  0.019140625
+ Data analyzed by                       =  pulsar
+ Any additional notes:
+    2 polns were summed.  Samples have 8 bits.
+"""
+
+
 def numbers(shape, bits, seed=0, signed=False):
     random = np.random.default_rng(seed)
     if bits == 32:

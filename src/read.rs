@@ -777,7 +777,7 @@ pub fn column(open: &Open, name: &str) -> Result<Array> {
     let missing = || Error::Argument(format!("this file has no table with a column {name:?}"));
     let table = layout.table.as_ref().ok_or_else(missing)?;
     let column = table.columns.iter().find(|column| column.name.eq_ignore_ascii_case(name)).ok_or_else(missing)?;
-    let Some(dtype) = column.dtype().filter(|_| !column.is_scaled) else {
+    let Some(dtype) = column.numbers() else {
         return Err(Error::Unsupported(format!("the column {name} has no plain numbers")));
     };
     let count = |len: u64| usize::try_from(len).map_err(|_| Error::Memory("this is too large".into()));

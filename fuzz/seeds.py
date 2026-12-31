@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "tests"))
 
-from files import breakthrough, dada, filterbank, guppi, mark4, mark5b, numbers, psrfits, vdif
+from files import INF, breakthrough, dada, filterbank, guppi, mark4, mark5b, numbers, psrfits, vdif
 
 folder = pathlib.Path(sys.argv[1])
 folder.mkdir(parents=True, exist_ok=True)
@@ -35,3 +35,4 @@ for bits, tracks, fan in [(1, 16, 4), (2, 16, 2)]:
     data = mark4(numbers((20000 * fan * 3, 1, tracks // fan // bits), bits), tracks, fan, bits, lost=(1,))
     (folder / f"{bits}.m4").write_bytes(data[: 2 * 40000 + 320])
     (folder / f"{bits}.m5b").write_bytes(mark5b(numbers((80000 // bits // 8 * 4, 1, 8), bits), bits, 2, lost=(1,)))
+(folder / "a.inf").write_text(INF)

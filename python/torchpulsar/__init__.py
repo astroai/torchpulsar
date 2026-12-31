@@ -1,5 +1,5 @@
 """Reads and writes pulsar and radio burst data as tensors: filterbank files of SIGPROC, PSRFITS and Breakthrough Listen's
-HDF5, and the voltages of GUPPI, DADA and VDIF.
+HDF5, folded pulses, time series of PRESTO, and the voltages of GUPPI, DADA, VDIF, Mark 5B and Mark 4.
 
 >>> import torchpulsar
 >>> file = torchpulsar.open("search.fil")
@@ -39,8 +39,12 @@ def write(
     scale: Any = None,
     offset: Any = None,
     weights: Any = None,
+    period: float | None = None,
+    columns: Mapping[str, Any] | None = None,
 ) -> None:
-    """Write a recording that is in memory. `create` says what the arguments mean, and `Writer.write` the last three."""
+    """Write a recording that is in memory. `create` says what the arguments mean, and `Writer.write` does for `scale`,
+    `offset`, `weights` and `columns`.
+    """
     with create(
         path,
         like=like,
@@ -53,5 +57,6 @@ def write(
         block=block,
         format=format,
         overwrite=overwrite,
+        period=period,
     ) as file:
-        file.write(data, scale=scale, offset=offset, weights=weights)
+        file.write(data, scale=scale, offset=offset, weights=weights, columns=columns)

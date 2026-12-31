@@ -266,8 +266,22 @@ def test_quantize(bits):
     others, scales, offsets = ops.quantize(x, bits, signed=True)
     assert others.dtype == torch.int8 and (others.int() + 2 ** (bits - 1) == codes).all()
     assert torch.allclose(others * scales + offsets, codes * scale + offset, atol=1e-3)
+    # Channels without any signal come back as they are.
+    codes, scale, offset = ops.quantize(torch.full((9, 1), 3.0), bits)
+    assert (codes * scale + offset == 3).all()
     # The best that equal steps can do for noise.
     assert loss < {1: 0.61, 2: 0.35, 4: 0.11, 8: 0.015}[bits]
+
+
+def test_quantize_folded_pulses():
+    x = torch.randn(4, 2, 8, 256) * torch.logspace(-3, 3, 8)[:, None]
+    codes, scale, offset = ops.quantize(x, 16, sigmas=None, dim=-1, signed=True)
+    assert codes.dtype == torch.int16 and scale.shape == offset.shape == (4, 2, 8)
+    assert (codes.amin(-1) == -(2**15)).all() and (codes.amax(-1) == 2**15 - 1).all()
+    assert ((codes * scale[..., None] + offset[..., None] - x).abs() <= 0.51 * scale[..., None]).all()
+    assert ops.quantize(x, 16)[0].dtype == torch.uint16
+    with pytest.raises(ValueError, match="8 bits, or 16"):
+        ops.quantize(x, 12)
 
 
 def test_a_search_from_a_file(tmp_path):

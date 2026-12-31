@@ -10,6 +10,7 @@ use bolide_base::file::Bytes;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use torchpulsar::file::File;
+use torchpulsar::formats::presto::series_of;
 use torchpulsar::layout::{Blocks, Hints, Last};
 use torchpulsar::read::{Numbers, Open, Span, column, read};
 use torchpulsar::recording::Recording;
@@ -88,8 +89,10 @@ fuzz_target!(|bytes: &[u8]| {
     let seed = bytes.iter().fold(1u64, |all, byte| all.wrapping_mul(31).wrapping_add(u64::from(*byte)));
     let bytes = Arc::new(bytes.to_vec());
     let open = |hints| File::of(Bytes(bytes.clone()), "bytes", hints);
+    // This is the header of a time series, and also its numbers.
+    let series = series_of(&String::from_utf8_lossy(&bytes)).map(Arc::new);
     // A file of Mark 5B does not say how many channels it has.
-    let more = Hints { channels: Some(1 << (seed % 5)), day: Some(59000.0), ..Hints::default() };
+    let more = Hints { series, channels: Some(1 << (seed % 5)), day: Some(59000.0), ..Hints::default() };
     if let Ok(file) = open(Hints::default()).or_else(|_| open(more)) {
         let _ = file.with(|open| look(open, seed));
         let _ = Recording::open(vec![file], true).and_then(|recording| recording.gaps());
