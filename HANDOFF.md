@@ -4,8 +4,8 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 and writes, what it promises, and how to build and test it.
 
 - **What it is.** Recordings of pulsars and fast radio bursts into tensors and back, in Rust, and what a search needs
-  after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1bb`,
-  and on [torchhdf5](https://github.com/astroai/torchhdf5) at `a0aba896` for the files of Breakthrough Listen.
+  after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `8ca5861c`,
+  and on [torchhdf5](https://github.com/astroai/torchhdf5) at `dcc4d014` for the files of Breakthrough Listen.
 - **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness asks 199 questions about public files
   of SIGPROC and PSRFITS: 234 answers equal the truth, none differs, and one is refused, from a server that cannot
   send parts of a file. It is not on PyPI.

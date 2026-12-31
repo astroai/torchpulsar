@@ -129,7 +129,7 @@ def card(name, value):
     return f"{name:<8}= {text:>20}".ljust(80).encode()
 
 
-def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=False, **more):
+def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=False, packets=4, **more):
     """A raw file of (samples, polarizations, channels, 2), with so many samples in a block."""
     count, polarizations, channels, _ = array.shape
     packet = samples // 4
@@ -146,7 +146,7 @@ def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=Fal
         if by_time:
             block = block.transpose(0, 2, 1, 3)
         # Headers do not have the same length everywhere.
-        header = start | {"PKTIDX": i * 4 + more.get("PKTIDX", 0)} | ({"NEWS": "x"} if i == 5 else {})
+        header = start | {"PKTIDX": i * packets + more.get("PKTIDX", 0)} | ({"NEWS": "x"} if i == 5 else {})
         header = b"".join(card(name, value) for name, value in header.items()) + b"END".ljust(80)
         header += b" " * (-len(header) % 512 if direct else 0)
         data += header + pack(block, bits, "big")

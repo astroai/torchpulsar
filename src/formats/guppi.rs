@@ -107,8 +107,15 @@ impl Shape {
     fn packets(&self, header: &Header) -> Option<u64> {
         let count = |name| header.count(name).ok().filter(|count| *count > 0);
         count("PIPERBLK").or_else(|| {
-            let bytes = self.size / (self.samples + self.overlap) * self.samples;
-            count("PKTSIZE").map(|size| bytes / size).filter(|packets| *packets > 0)
+            let packet = u128::from(count("PKTSIZE")?);
+            let size = u128::from(self.size);
+            // Breakthrough Listen packs 8 bits into 2 later on, and the packets are those of before. NPKT has all that
+            // came for a block. It is not exact in the files of all recorders, but tells which of the two it was.
+            let more = u128::from(8 / self.bits.clamp(1, 8));
+            let came = count("NPKT").map_or(size, |count| u128::from(count) * packet);
+            let times = if came * 2 > size * (1 + more) { more } else { 1 };
+            let bytes = size * times * u128::from(self.samples) / u128::from(self.samples + self.overlap);
+            u64::try_from(bytes / packet).ok().filter(|packets| *packets > 0)
         })
     }
 }
@@ -227,9 +234,9 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
 
 /// The header in front of a new block.
 pub fn header_for(new: &New, block: u64) -> Result<Vec<u8>> {
-    const OWN: [&str; 17] = [
+    const OWN: [&str; 18] = [
         "BLOCSIZE", "NBITS", "NPOL", "OBSNCHAN", "OBSFREQ", "OBSBW", "CHAN_BW", "TBIN", "OVERLAP", "PKTIDX", "PKTSIZE",
-        "PIPERBLK", "DIRECTIO", "PKTFMT", "CHANMAJ", "STT_IMJD", "STT_SMJD",
+        "NPKT", "PIPERBLK", "DIRECTIO", "PKTFMT", "CHANMAJ", "STT_IMJD", "STT_SMJD",
     ];
     let int = |number: u64| Value::Int(number as i64);
     let mut own = vec![

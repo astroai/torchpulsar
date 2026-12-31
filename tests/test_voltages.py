@@ -82,6 +82,20 @@ def test_blocks_of_guppi_that_were_lost(bits):
     assert torchpulsar.open(guppi(array, 8, 256, overlap=32, lost=(1,))).gaps() == [(288, 512)]
 
 
+def test_packets_of_guppi_with_more_bits(tmp_path):
+    """Breakthrough Listen makes 2 bits of the 8 that came. The numbers of the packets stay."""
+    array = numbers((8 * 256, 2, 16, 2), 2)
+    more = {"packets": 16, "PKTSIZE": 1024, "NPKT": 16, "PKTIDX": 5 * 16}
+    file = torchpulsar.open(guppi(array, 2, 256, **more))
+    assert file.gaps() == [] and file.start == pytest.approx((59000, 86390.25 + 5 * 256 * 1e-5))
+    same(file[:], array)
+    assert torchpulsar.open(guppi(array, 2, 256, lost=(4,), **more)).gaps() == [(1024, 1280)]
+    # A new file has a packet for each block, whatever the other one had.
+    torchpulsar.write(tmp_path / "new.raw", file[:], like=file, block=256)
+    new = torchpulsar.open(tmp_path / "new.raw")
+    assert new.gaps() == [] and new.start == pytest.approx(file.start) and "NPKT" not in new.header
+
+
 def test_blocks_of_guppi_without_numbers():
     array = numbers((4 * 256, 1, 16, 2), 8, signed=True)
     data = guppi(array, 8, 256)
