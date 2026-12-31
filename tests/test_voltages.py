@@ -162,6 +162,25 @@ def test_frames_of_vdif_that_were_lost_or_late():
         file[700 * 64]
 
 
+def test_frames_of_vdif_that_come_twice():
+    array = numbers((64 * 50, 2, 1, 1), 2)
+    size = 32 + 64 // 4
+    data = vdif(array, 2, 64, 100)
+    # The frame 40 of the first thread has the header of another one, with other numbers behind it. So one is missing,
+    # and another one is there twice. The one in its own place counts, whatever is read.
+    for other, is_valid in [(38, True), (42, True), (60, True), (42, False)]:
+        header = bytearray(data[other * size :][:32])
+        if not is_valid:
+            header[3] |= 1 << 7
+        file = torchpulsar.open(data[: 40 * size] + bytes(header) + data[40 * size + 32 :])
+        scaled = LEVELS[2][array[..., 0]]
+        scaled[20 * 64 : 21 * 64, 0] = 0
+        same(file.read(scaled=True), scaled)
+        for start in range(18 * 64, 32 * 64, 32):
+            same(file.read(slice(start, start + 70), scaled=True), scaled[start : start + 70])
+        assert file.gaps() == [(20 * 64, 21 * 64)]
+
+
 def test_what_is_refused():
     array = numbers((640, 2, 1, 1), 2)
     good = vdif(array, 2, 64, 5)

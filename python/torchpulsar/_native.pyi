@@ -22,8 +22,8 @@ class Array:
     def __dlpack_device__(self) -> tuple[int, int]: ...
 
 class File:
-    """A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA or VDIF, or several of them as one. `file[0:4096]` reads
-    these samples.
+    """A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]`
+    reads these samples.
 
     Its axes are samples, polarizations and channels. Folded data have subintegrations instead of samples, and the bins
     of the pulse as a last axis. For voltages with two parts, the last axis has the real and the imaginary one.
@@ -40,7 +40,7 @@ class File:
     @property
     def ndim(self) -> int: ...
     @property
-    def format(self) -> Literal["sigproc", "psrfits", "guppi", "dada", "vdif"]: ...
+    def format(self) -> Literal["sigproc", "psrfits", "guppi", "dada", "vdif", "hdf5"]: ...
     @property
     def dtype(self) -> str:
         """The type of the numbers in memory without `scaled`."""
@@ -53,6 +53,10 @@ class File:
     @property
     def frequencies(self) -> list[float]:
         """The middles of the channels in MHz, in the order of the file."""
+    def channels(self, low: float, high: float) -> slice:
+        """The channels whose middles are from `low` to `high` MHz, for an index. Unlike `frequencies`, this is quick for
+        files with millions of channels.
+        """
     @property
     def start(self) -> tuple[int, float] | None:
         """When the first sample began: a day, as a modified Julian date, and the seconds since it began."""
@@ -105,6 +109,9 @@ class Shifts:
 
 def open(source: Any, library: Library = "torch", device: Any = None, gaps: bool = False) -> File:
     """Open a path, an address, a file that is open in Python, bytes, or a list of them as one recording."""
+
+def keep_unpacked(bytes: int) -> None:
+    """Keep no more than so many bytes of unpacked chunks of HDF5, for all files together. It is 256 MB otherwise."""
 
 def create(
     path: Any,

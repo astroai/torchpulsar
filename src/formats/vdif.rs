@@ -3,13 +3,13 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use bolide_base::{DType, Result, Source, pool};
 use bolide_gather::{Origin, each_part};
 
 use crate::header::{Header, Moment, Value, damaged, day_of, unsupported, up_to};
-use crate::layout::{Blocks, Format, Last, Layout, Levels};
+use crate::layout::{Blocks, Format, Frequencies, Last, Layout, Levels};
 
 /// The words of a header that every frame has.
 const WORDS: usize = 8;
@@ -118,15 +118,28 @@ pub struct Frames {
     rate: Option<u64>,
 }
 
-/// What is known about the frame of a thread at a place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Found {
-    /// Nothing yet.
-    Nothing,
-    /// Its header says that its numbers mean nothing.
-    Invalid,
-    /// The byte behind its header, from the first one of those that were read.
-    At(usize),
+/// How good a frame of a thread at a place is. Several can have the same number in their headers. The one that is where
+/// it should be if none was lost is better than the others, then one with numbers that mean something, and then the
+/// first one. So everybody finds the same one, whatever else was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    is_at_home: bool,
+    is_valid: bool,
+}
+
+/// A frame of a thread at a place.
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    rank: Rank,
+    at: usize,
+}
+
+impl Found {
+    /// The byte behind its header, from the first one of those that were read, unless its header says that its numbers
+    /// mean nothing.
+    pub fn numbers(self) -> Option<usize> {
+        self.rank.is_valid.then_some(self.at)
+    }
 }
 
 impl Frames {
@@ -171,18 +184,30 @@ impl Frames {
         Ok(start.saturating_sub(slack) * self.size..end.max(start).saturating_add(slack).min(self.count) * self.size)
     }
 
+    fn rank(&self, frame: Frame, i: u64, place: u64) -> Rank {
+        Rank { is_at_home: i / self.threads.len() as u64 == place, is_valid: frame.is_valid() }
+    }
+
     /// Look for the frames of these places in bytes of the file, and write down where they are: all threads of the
-    /// first place, then those of the next one.
-    pub fn find(&self, bytes: &[u8], start: u64, places: Range<u64>, found: &mut [Found]) -> Result<()> {
-        found.fill(Found::Nothing);
+    /// first place, then those of the next one. Without `anywhere`, only those count that are where they should be.
+    pub fn find(
+        &self,
+        bytes: &[u8],
+        start: u64,
+        places: Range<u64>,
+        anywhere: bool,
+        found: &mut [Option<Found>],
+    ) -> Result<()> {
+        found.fill(None);
         for (i, bytes) in bytes.chunks_exact(self.size as usize).enumerate() {
-            let frame = self.checked(bytes, start / self.size + i as u64)?;
+            let number = start / self.size + i as u64;
+            let frame = self.checked(bytes, number)?;
             let place = u64::try_from(self.place(frame)).ok().filter(|place| places.contains(place));
             let (Some(place), Ok(thread)) = (place, self.threads.binary_search(&frame.thread())) else { continue };
             let found = &mut found[(place - places.start) as usize * self.threads.len() + thread];
-            if !matches!(found, Found::At(_)) {
-                let at = i * self.size as usize + self.header as usize;
-                *found = if frame.is_valid() { Found::At(at) } else { Found::Invalid };
+            let rank = self.rank(frame, number, place);
+            if (anywhere || rank.is_at_home) && found.is_none_or(|found| found.rank < rank) {
+                *found = Some(Found { rank, at: i * self.size as usize + self.header as usize });
             }
         }
         Ok(())
@@ -191,7 +216,8 @@ impl Frames {
     /// For each of the first `places`, whether all threads have a frame there that is valid.
     pub fn there(&self, file: &Arc<dyn Origin>, places: u64) -> Result<Vec<bool>> {
         let threads = self.threads.len();
-        let there: Vec<AtomicBool> = (0..places as usize * threads).map(|_| AtomicBool::new(false)).collect();
+        // The best rank that was found for each, as a number that is odd if it is valid. 0 is for none.
+        let there: Vec<AtomicU8> = (0..places as usize * threads).map(|_| AtomicU8::new(0)).collect();
         let at_once = PART.div_ceil(self.size);
         let parts: Vec<u64> = (0..self.count).step_by(at_once as usize).collect();
         let range = |first: u64| first * self.size..(first + at_once).min(self.count) * self.size;
@@ -201,16 +227,17 @@ impl Frames {
             for (i, bytes) in (first..).zip(bytes.chunks_exact(self.size as usize)) {
                 let frame = self.checked(bytes, i)?;
                 let place = usize::try_from(self.place(frame));
-                if let (true, Ok(place), Ok(thread)) =
-                    (frame.is_valid(), place, self.threads.binary_search(&frame.thread()))
+                if let (Ok(place), Ok(thread)) = (place, self.threads.binary_search(&frame.thread()))
                     && let Some(there) = there.get(place.saturating_mul(threads).saturating_add(thread))
                 {
-                    there.store(true, Relaxed);
+                    let Rank { is_at_home, is_valid } = self.rank(frame, i, place as u64);
+                    there.fetch_max(2 + 2 * u8::from(is_at_home) + u8::from(is_valid), Relaxed);
                 }
             }
             Ok(())
         })?;
-        Ok(there.chunks_exact(threads).map(|threads| threads.iter().all(|there| there.load(Relaxed))).collect())
+        let is_there = |there: &AtomicU8| there.load(Relaxed) % 2 == 1;
+        Ok(there.chunks_exact(threads).map(|threads| threads.iter().all(is_there)).collect())
     }
 
     /// The threads, from the first frames, and the earliest of these.
@@ -334,7 +361,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         overlap: 0,
         table: None,
         levels: Levels::Table(levels(bits)),
-        frequencies: vec![],
+        frequencies: Frequencies::Unknown,
     })
 }
 

@@ -3,7 +3,7 @@
 use bolide_base::{DType, Error, Result, Source};
 
 use crate::header::{Header, Moment, Reader, Value, damaged, joined, unsupported, up_to};
-use crate::layout::{Blocks, Format, Last, Layout, Levels, even_frequencies};
+use crate::layout::{Blocks, Format, Frequencies, Last, Layout, Levels};
 use crate::write::New;
 
 const INTS: [&str; 12] = [
@@ -76,10 +76,11 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
     let at = reader.at as u64;
     // The number in the header is often wrong, also in files of SIGPROC itself, so the length of the file counts.
     let samples = file.size().saturating_sub(at).saturating_mul(8) / sample;
-    if frequencies.is_empty()
+    let mut frequencies = Frequencies::listed(frequencies);
+    if frequencies == Frequencies::Unknown
         && let (Some(first), Some(step)) = (header.float("fch1"), header.float("foff"))
     {
-        frequencies = even_frequencies(first, step, channels, file);
+        frequencies = Frequencies::even(first, step, channels, file);
     }
     Ok(Layout {
         format: Format::Sigproc,
@@ -100,11 +101,17 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
     })
 }
 
-/// The header of a new file.
-pub fn header_for(new: &New) -> Result<Vec<u8>> {
-    // Those of `Layout`, and some that are not true any more.
-    const OWN: [&str; 11] =
-        ["nchans", "nifs", "nbits", "signed", "tsamp", "tstart", "fch1", "foff", "nsamples", "nbins", "npuls"];
+/// The names of what follows from the numbers, and some that are not true for a new file.
+pub const OWN: [&str; 11] =
+    ["nchans", "nifs", "nbits", "signed", "tsamp", "tstart", "fch1", "foff", "nsamples", "nbins", "npuls"];
+
+/// Whether a header can have such a name.
+pub fn knows(name: &str) -> bool {
+    OWN.contains(&name) || INTS.contains(&name) || FLOATS.contains(&name) || TEXTS.contains(&name)
+}
+
+/// What a header says about the numbers of a new file.
+pub fn own(new: &New) -> Result<Vec<(&'static str, Value)>> {
     let int = |number: u64| Value::Int(number as i64);
     // Most programs want to have these.
     let mut own = vec![
@@ -124,13 +131,18 @@ pub fn header_for(new: &New) -> Result<Vec<u8>> {
         own.extend([("fch1", Value::Float(first)), ("foff", Value::Float(step))]);
     }
     own.extend(new.start.map(|start| ("tstart", Value::Float(start.date()))));
+    Ok(own)
+}
+
+/// The header of a new file.
+pub fn header_for(new: &New) -> Result<Vec<u8>> {
     let mut header = vec![];
     let text = |header: &mut Vec<u8>, text: &str| {
         header.extend((text.len() as i32).to_le_bytes());
         header.extend(text.as_bytes());
     };
     text(&mut header, "HEADER_START");
-    for (name, value) in joined(own, &new.headers[0], |name| OWN.contains(&name)) {
+    for (name, value) in joined(own(new)?, &new.headers[0], |name| OWN.contains(&name)) {
         text(&mut header, &name);
         let known = (INTS.contains(&&*name), FLOATS.contains(&&*name), TEXTS.contains(&&*name));
         match (known, value.int().and_then(|number| i32::try_from(number).ok()), value.float(), value.text()) {

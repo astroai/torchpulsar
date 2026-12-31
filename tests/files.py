@@ -2,6 +2,8 @@
 
 import struct
 
+import h5py
+import hdf5plugin
 import numpy as np
 import torch
 from astropy.io import fits
@@ -41,6 +43,21 @@ def filterbank(array, bits, **more):
                 type(value)
             ](value)
     return data + text("HEADER_END") + pack(array, bits, "little")
+
+
+def breakthrough(path, array, *, chunks=True, codec="bitshuffle", **more):
+    """A file of HDF5 as blimpy writes it."""
+    codecs = {"bitshuffle": lambda: hdf5plugin.Bitshuffle(), "gzip": lambda: {"compression": "gzip"}, None: dict}
+    names = {"nchans": array.shape[2], "nifs": array.shape[1], "nbits": 8 * array.itemsize, "tsamp": 1e-3}
+    names |= {"fch1": 1500.0, "foff": -0.5, "source_name": "J0000+0000", "src_raj": 12.5, "src_dej": -0.75, **more}
+    with h5py.File(path, "w") as file:
+        file.attrs["CLASS"], file.attrs["VERSION"] = "FILTERBANK", "1.0"
+        data = file.create_dataset("data", data=array, chunks=chunks, **codecs[codec]())
+        for i, label in enumerate((b"time", b"feed_id", b"frequency")):
+            data.dims[i].label = label
+        data.attrs.update({name: value for name, value in names.items() if value is not None})
+        file.create_dataset("mask", array.shape, "u1", chunks=chunks)
+    return path.read_bytes()
 
 
 def psrfits(path, array, bits, rows, *, signed=False, zero=None, mode="SEARCH", before=0):

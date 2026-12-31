@@ -8,9 +8,9 @@ use bolide_base::publish::Draft;
 use bolide_base::{DType, Error, Result, pool};
 use bolide_gather::{Block, Encoding, scatter, swap};
 
-use crate::formats::{dada, guppi, psrfits, sigproc};
+use crate::formats::{dada, guppi, hdf5, psrfits, sigproc};
 use crate::header::{Moment, Value, unsupported};
-use crate::layout::Format;
+use crate::layout::{Format, Frequencies};
 
 /// A thread makes about so many bytes at a time, and so many are in memory at once.
 const PART: u64 = 1 << 20;
@@ -31,12 +31,11 @@ pub struct New {
     /// Seconds from one sample to the next.
     pub step: f64,
     pub start: Option<Moment>,
-    /// In MHz, or empty.
-    pub frequencies: Vec<f64>,
+    pub frequencies: Frequencies,
     /// More values for the header, and for PSRFITS also for that of the table SUBINT. Those that say how the numbers
     /// lie come from the numbers.
     pub headers: [Vec<(String, Value)>; 2],
-    /// So many samples are in a block, or in a row of PSRFITS. The others have no blocks.
+    /// So many samples are in a block, in a row of PSRFITS, or in a chunk of HDF5. The others have no blocks.
     pub block: u64,
 }
 
@@ -53,12 +52,16 @@ impl New {
 
     /// The first channel and the distance to the next one, if they all have the same.
     pub fn band(&self) -> Result<Option<(f64, f64)>> {
-        let (Some(first), Some(last)) = (self.frequencies.first(), self.frequencies.last()) else { return Ok(None) };
-        let steps = self.frequencies.len() as f64 - 1.0;
-        let step = if steps > 0.0 { (last - first) / steps } else { 0.0 };
+        let all = match &self.frequencies {
+            Frequencies::Unknown => return Ok(None),
+            Frequencies::Even { first, step, .. } => return Ok(Some((*first, *step))),
+            Frequencies::Listed(all) => all,
+        };
+        let (first, steps) = (all[0], all.len() as f64 - 1.0);
+        let step = if steps > 0.0 { (all[all.len() - 1] - first) / steps } else { 0.0 };
         let is_even = |(i, frequency): (usize, &f64)| (first + i as f64 * step - frequency).abs() <= 0.01 * step.abs();
-        if self.frequencies.iter().enumerate().all(is_even) {
-            return Ok(Some((*first, step)));
+        if all.iter().enumerate().all(is_even) {
+            return Ok(Some((first, step)));
         }
         unsupported("this format has only channels that are all as far from each other")
     }
@@ -81,7 +84,8 @@ impl New {
             | (Format::Dada, DType::Int8, 8) => true,
             (Format::Guppi, DType::UInt8, 2) | (Format::Guppi, DType::Int8, 4 | 8) => self.parts == 2,
             (Format::Guppi, DType::Int16, 16) => self.parts == 2,
-            (Format::Sigproc | Format::Psrfits | Format::Dada, DType::Float32, 32) => true,
+            (Format::Sigproc | Format::Psrfits | Format::Dada | Format::Hdf5, DType::Float32, 32) => true,
+            (Format::Hdf5, DType::UInt8 | DType::Int8, 8) | (Format::Hdf5, DType::UInt16 | DType::Int16, 16) => true,
             _ => false,
         }
     }
@@ -97,7 +101,7 @@ impl New {
                 self.bits
             ));
         }
-        if self.parts == 2 && matches!(self.format, Format::Sigproc | Format::Psrfits) {
+        if self.parts == 2 && matches!(self.format, Format::Sigproc | Format::Psrfits | Format::Hdf5) {
             return unsupported(format!(
                 "{} is for intensities, and not for voltages with two parts",
                 self.format.name()
@@ -110,11 +114,10 @@ impl New {
         if !(self.sample() * self.bits).is_multiple_of(8) {
             return unsupported("a sample has to end with a whole byte");
         }
-        if !self.frequencies.is_empty() && self.frequencies.len() as u64 != self.channels {
-            let count = self.frequencies.len();
+        if let Some(count) = self.frequencies.count().filter(|count| *count != self.channels) {
             return wrong(format!("there are {count} frequencies for {} channels", self.channels));
         }
-        if self.frequencies.iter().any(|number| !number.is_finite()) || !(self.step > 0.0 && self.step.is_finite()) {
+        if !self.frequencies.are_finite() || !(self.step > 0.0 && self.step.is_finite()) {
             return wrong("the frequencies have to be numbers, and the step more than 0".into());
         }
         if self.block == 0 || self.bytes(1).checked_mul(self.block).is_none_or(|bytes| bytes > 1 << 40) {
@@ -126,6 +129,9 @@ impl New {
     /// How many samples are best in a block, if somebody writes so many at once. All blocks are complete then, unless
     /// only blocks that are much too small would be.
     pub fn best_block(&self, samples: u64) -> u64 {
+        if self.format == Format::Hdf5 {
+            return hdf5::best_block(self);
+        }
         // Programs read and write one of them at a time.
         let (bytes, most) = if self.format == Format::Guppi { (1 << 25, u64::MAX) } else { (1 << 22, 8192) };
         let most = (bytes / self.bytes(1).max(1)).clamp(1, most);
@@ -150,6 +156,7 @@ impl New {
             Format::Guppi => Ok(vec![]),
             Format::Dada => dada::header_for(self, samples),
             Format::Vdif => unsupported("nobody has taught us yet to write VDIF"),
+            Format::Hdf5 => unreachable!("torchhdf5 writes these"),
         }
     }
 
@@ -161,7 +168,7 @@ impl New {
         let [polarizations, channels, parts] = [self.polarizations, self.channels, self.parts];
         // So many numbers are between two neighbours on each axis in the file, if that is not as in tensors.
         let strides = match self.format {
-            Format::Sigproc | Format::Psrfits | Format::Vdif => None,
+            Format::Sigproc | Format::Psrfits | Format::Vdif | Format::Hdf5 => None,
             Format::Dada => Some([self.sample(), parts, polarizations * parts]),
             Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
         };
@@ -236,11 +243,16 @@ pub struct Factors {
     pub weights: Vec<f32>,
 }
 
+/// Where the numbers go.
+enum Sink {
+    Plain { draft: Draft, file: fs::File },
+    Hdf5(torchhdf5::Writer),
+}
+
 /// A file that is being written. If it is dropped before [`Writer::finish`], there is no file.
 pub struct Writer {
     path: PathBuf,
-    draft: Draft,
-    file: fs::File,
+    sink: Sink,
     new: New,
     samples: u64,
     blocks: u64,
@@ -252,20 +264,16 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, new: New, replaces: bool) -> Result<Writer> {
         new.check()?;
-        let header = new.header(0)?;
         let failed = |error: io::Error| Error::io(path, &error);
-        let (draft, mut file) = Draft::new(path, replaces, ".torchpulsar").map_err(failed)?;
-        file.write_all(&header).map_err(failed)?;
-        Ok(Writer {
-            path: path.into(),
-            draft,
-            file,
-            new,
-            samples: 0,
-            blocks: 0,
-            pending: vec![],
-            factors: Factors::default(),
-        })
+        let sink = if new.format == Format::Hdf5 {
+            Sink::Hdf5(torchhdf5::Writer::create(path, replaces, None)?)
+        } else {
+            let header = new.header(0)?;
+            let (draft, mut file) = Draft::new(path, replaces, ".torchpulsar").map_err(failed)?;
+            file.write_all(&header).map_err(failed)?;
+            Sink::Plain { draft, file }
+        };
+        Ok(Writer { path: path.into(), sink, new, samples: 0, blocks: 0, pending: vec![], factors: Factors::default() })
     }
 
     /// Whether numbers of this type and shape can follow the ones that are there.
@@ -310,8 +318,13 @@ impl Writer {
         self.factors = factors;
         self.samples += (numbers.len() / sample) as u64;
         let is_same = self.new.bits >= 8 && (self.new.dtype.size() == 1 || cfg!(target_endian = "little"));
-        if self.new.format == Format::Sigproc && is_same {
-            return self.file.write_all(numbers).map_err(|error| Error::io(&self.path, &error));
+        match &mut self.sink {
+            Sink::Hdf5(_) if numbers.is_empty() => return Ok(()),
+            Sink::Hdf5(file) => return hdf5::append(file, &self.new, numbers),
+            Sink::Plain { file, .. } if self.new.format == Format::Sigproc && is_same => {
+                return file.write_all(numbers).map_err(|error| Error::io(&self.path, &error));
+            }
+            Sink::Plain { .. } => (),
         }
         let block = if self.new.has_blocks() { self.new.block } else { (PART / sample as u64).max(1) };
         let block = usize::try_from(block).unwrap_or(usize::MAX).saturating_mul(sample);
@@ -354,8 +367,9 @@ impl Writer {
             new.encode(numbers, samples, &mut out)?;
             Ok::<_, Error>(out)
         })?;
+        let Sink::Plain { file, .. } = &mut self.sink else { unreachable!("torchhdf5 has blocks of its own") };
         for bytes in made {
-            self.file.write_all(&bytes).map_err(|error| Error::io(&self.path, &error))?;
+            file.write_all(&bytes).map_err(|error| Error::io(&self.path, &error))?;
         }
         self.blocks += blocks.len() as u64;
         Ok(())
@@ -380,6 +394,10 @@ impl Writer {
             pending.resize(sample * self.new.block as usize, 0);
             self.blocks(&[&pending])?;
         }
+        let (draft, mut file) = match self.sink {
+            Sink::Hdf5(file) => return hdf5::finish(file, &self.new),
+            Sink::Plain { draft, file } => (draft, file),
+        };
         let header = self.new.header(self.samples)?;
         let mut end = vec![];
         if self.new.format == Format::Psrfits {
@@ -387,11 +405,11 @@ impl Writer {
             end.resize((size.next_multiple_of(psrfits::BLOCK) - size) as usize, 0);
         }
         let mut complete = || {
-            self.file.write_all(&end)?;
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(&header)
+            file.write_all(&end)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header)
         };
-        let done = complete().and_then(|()| self.draft.publish(self.file, false));
+        let done = complete().and_then(|()| draft.publish(file, false));
         done.map_err(|error| Error::io(&self.path, &error))
     }
 }

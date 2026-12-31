@@ -4,7 +4,7 @@
 use bolide_base::{DType, Result, Source};
 
 use crate::header::{Header, Moment, Value, card, card_of, damaged, joined, unsupported, up_to};
-use crate::layout::{Blocks, Format, Last, Layout, Levels, Place, band};
+use crate::layout::{Blocks, Format, Frequencies, Last, Layout, Levels, Place};
 use crate::write::New;
 
 const CARD: usize = 80;
@@ -197,10 +197,15 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
     });
     // Several antennas have their channels one behind the other.
     let antennas = header.count("NANTS").ok().filter(|count| *count > 1 && channels.is_multiple_of(*count));
-    let mut frequencies = band(&header, "OBSFREQ", "OBSBW", channels / antennas.unwrap_or(1), file);
-    if let Some(antennas) = antennas.and_then(|count| usize::try_from(count).ok()) {
-        frequencies = frequencies.repeat(antennas);
-    }
+    let band = |channels| Frequencies::band(&header, "OBSFREQ", "OBSBW", channels, file);
+    let frequencies = match antennas.and_then(|count| usize::try_from(count).ok()) {
+        // Together, they are not more than the file has bytes.
+        Some(count) if band(channels) != Frequencies::Unknown => {
+            Frequencies::listed(band(channels / count as u64).iter().collect::<Vec<_>>().repeat(count))
+        }
+        Some(_) => Frequencies::Unknown,
+        None => band(channels),
+    };
     Ok(Layout {
         format: Format::Guppi,
         step,

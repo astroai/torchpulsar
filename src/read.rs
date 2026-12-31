@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use bolide_base::{Array, DType, Error, Result, pool};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, Repeat, each_part, scatter, swap};
+use torchhdf5::Dataset;
 
+use crate::formats::hdf5;
 use crate::formats::vdif::{Found, Frames};
 use crate::header::unsupported;
 use crate::layout::{Blocks, Column, Last, Layout, Levels, Scales};
@@ -29,6 +31,8 @@ const SPARSE: usize = 8;
 pub struct Open {
     pub origin: Arc<dyn Origin>,
     pub layout: Arc<Layout>,
+    /// The numbers, if it is a file of HDF5.
+    pub data: Option<Dataset>,
     /// What errors call it.
     pub name: Arc<str>,
 }
@@ -133,9 +137,24 @@ pub fn read_into(files: &[Open], pieces: &[Piece], numbers: Numbers, out: &mut [
     let mut jobs = vec![];
     let mut rest = out;
     let mut done = 0;
-    for piece in pieces.iter().filter(|piece| len(&piece.part) > 0) {
+    let mut pieces = pieces.iter().filter(|piece| len(&piece.part) > 0).peekable();
+    while let Some(piece) = pieces.next() {
         let open = &files[piece.file];
         let size = numbers.size(&open.layout);
+        if let Some(data) = &open.data {
+            // All that one file has at once, because several boxes can need the same chunk.
+            let mut parts = vec![piece.part];
+            let mut end = piece.at + len(&piece.part);
+            while let Some(next) = pieces.next_if(|next| next.file == piece.file && next.at == end) {
+                parts.push(next.part);
+                end += len(&next.part);
+            }
+            rest.split_off_mut(..(piece.at - done) * size).expect("the pieces are in order");
+            let out = rest.split_off_mut(..(end - piece.at) * size).expect("the pieces fit into the memory");
+            hdf5::read(data, &parts, numbers.dtype(&open.layout), out).map_err(|error| open.at(error))?;
+            done = end;
+            continue;
+        }
         let time = piece.part[0];
         let row = len(&piece.part) / time.count;
         let at_once = samples_at_once(&open.layout, &piece.part, row * size);
@@ -185,7 +204,7 @@ fn samples_at_once(layout: &Layout, part: &Part, row: usize) -> usize {
 
 /// Whether each channel has its samples one behind the other.
 fn is_by_channel(layout: &Layout) -> bool {
-    !matches!(layout.blocks, Blocks::Frames(_)) && layout.strides[0] < layout.strides[2]
+    matches!(layout.blocks, Blocks::Even { .. } | Blocks::Listed(_)) && layout.strides[0] < layout.strides[2]
 }
 
 /// Samples of a block, or some that no block has.
@@ -219,7 +238,7 @@ fn each_run(layout: &Layout, time: Axis, mut take: impl FnMut(Run)) {
                     _ => unreachable!("the last block ends with the last sample"),
                 }
             }
-            Blocks::Frames(_) => unreachable!("frames are found in another way"),
+            Blocks::Frames(_) | Blocks::Chunks { .. } => unreachable!("these are found in another way"),
         };
         let count = usize::try_from(left.div_ceil(time.step)).unwrap_or(usize::MAX).min(time.count - i);
         take(Run { block, first, indices: i..i + count });
@@ -524,14 +543,14 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
             return;
         }
         done = BYTES.with_borrow_mut(|memory| {
-            let mut found = vec![Found::Nothing; (places.end - places.start) as usize * frames.threads.len()];
+            let mut found: Vec<Option<Found>> = vec![None; (places.end - places.start) as usize * frames.threads.len()];
             let range = frames.bytes(places.clone());
             let mut bytes = view(open, range.clone(), memory)?;
-            frames.find(bytes, range.start, places.clone(), &mut found)?;
-            if found.contains(&Found::Nothing) {
+            frames.find(bytes, range.start, places.clone(), false, &mut found)?;
+            if found.iter().any(Option::is_none) {
                 let range = frames.bytes_around(&*open.origin, places.clone())?;
                 bytes = view(open, range.clone(), memory)?;
-                frames.find(bytes, range.start, places.clone(), &mut found)?;
+                frames.find(bytes, range.start, places.clone(), true, &mut found)?;
             }
             for (place, found) in places.zip(found.chunks_exact(frames.threads.len())) {
                 let start = place * frames.samples;
@@ -545,7 +564,7 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
                 // The other threads are between two samples.
                 let steps = steps.map(|step| if step.to == thread_len { Step { to: row, ..step } } else { step });
                 for (i, thread) in threads.indices().enumerate() {
-                    let Found::At(at) = found[thread as usize] else {
+                    let Some(at) = found[thread as usize].and_then(Found::numbers) else {
                         lost.push(Lost { indices: within.clone(), polarization: Some(i) });
                         continue;
                     };

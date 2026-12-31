@@ -11,8 +11,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
 
 use super::File;
+use crate::formats::hdf5;
 use crate::header::{Moment, Value};
-use crate::layout::{Format, Last, Layout};
+use crate::layout::{Format, Frequencies, Last, Layout};
 use crate::write::{self, Factors, New};
 
 type Values = Vec<(String, Value)>;
@@ -24,7 +25,7 @@ struct Wanted {
     format: Format,
     step: f64,
     start: Option<Moment>,
-    frequencies: Vec<f64>,
+    frequencies: Frequencies,
     bits: Option<u64>,
     /// The type and the bits of the numbers of another file, which are used if they fit.
     like: Option<(DType, u64)>,
@@ -235,16 +236,17 @@ impl Writer {
 /// Begin a new recording, whose samples come later with `Writer.write`.
 ///
 /// The ending of `path` says what file it is, or `format` does: "sigproc" (.fil and .tim), "psrfits" (.fits and .sf),
-/// "guppi" (.raw) or "dada".
+/// "guppi" (.raw), "dada", or "hdf5" (.h5) for a filterbank as those of Breakthrough Listen, packed without loss.
 ///
 /// `step` is in seconds, and `frequencies` has the middle of each channel in MHz. `start` is when the first sample began:
 /// a day, as a modified Julian date, and the seconds since then, or a single such date with less precision. All of these
-/// come from the file `like` if they are not given, and also the values in the headers if it has the same format.
+/// come from the file `like` if they are not given, and also the values in the headers if it has the same format, or if
+/// one is "sigproc" and the other one "hdf5".
 /// `header` and `subint_header` have more of those. What they say about the shape, the type and the times of the numbers
 /// is not used, because the numbers themselves and these arguments say so.
 ///
 /// The numbers have the `bits` of their type if nothing else is given. `block` is how many samples are in a row of
-/// PSRFITS or in a block of GUPPI.
+/// PSRFITS, in a block of GUPPI or in a chunk of HDF5.
 #[pyfunction]
 #[pyo3(signature = (path, *, like=None, step=None, frequencies=None, start=None, bits=None, header=None,
                     subint_header=None, block=None, format=None, overwrite=false))]
@@ -265,7 +267,9 @@ pub fn create(
     let wrong = |text: &str| Err(PyValueError::new_err(text.to_owned()));
     let ending = path.extension().and_then(|ending| ending.to_str());
     let Some(format) = format.as_deref().or(ending).and_then(Format::of) else {
-        return wrong("format has to be \"sigproc\", \"psrfits\", \"guppi\" or \"dada\", if the name does not say so");
+        return wrong(
+            "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\" or \"hdf5\", if the name does not say so",
+        );
     };
     if format == Format::Vdif {
         return Err(Error::Unsupported("nobody has taught us yet to write VDIF".into()).into());
@@ -274,7 +278,11 @@ pub fn create(
     let Some(step) = step.or(like.and_then(|like| like.step)) else {
         return wrong("step has to say how many seconds are between two samples");
     };
-    let frequencies = frequencies.or_else(|| like.map(|like| like.frequencies.clone())).unwrap_or_default();
+    let frequencies = match (frequencies, like) {
+        (Some(all), _) => Frequencies::listed(all),
+        (None, Some(like)) => like.frequencies.clone(),
+        (None, None) => Frequencies::Unknown,
+    };
     let start = start.map(|start| moment_of(&start)).transpose()?.or(like.and_then(|like| like.start));
     let mut headers = [vec![], vec![]];
     if let Some(like) = like.filter(|like| like.format == format) {
@@ -290,6 +298,12 @@ pub fn create(
                  numbers have, such as {{\"ZERO_OFF\": 0}}"
             ));
         }
+    }
+    // These two have the same names.
+    match like.map(|like| (like.format, format, &like.headers[0])) {
+        Some((Format::Sigproc, Format::Hdf5, header)) => headers[0] = hdf5::from_sigproc(header),
+        Some((Format::Hdf5, Format::Sigproc, header)) => headers[0] = hdf5::to_sigproc(header),
+        _ => (),
     }
     if format != Format::Psrfits && subint_header.is_some() {
         return wrong("only PSRFITS has a subint_header");

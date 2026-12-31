@@ -3,7 +3,7 @@
 use bolide_base::{DType, Error, Result, Source};
 
 use crate::header::{Header, Moment, Value, calendar, card, card_of, damaged, joined, unsupported};
-use crate::layout::{Blocks, Column, Format, Last, Layout, Levels, Scales, Table};
+use crate::layout::{Blocks, Column, Format, Frequencies, Last, Layout, Levels, Scales, Table};
 use crate::write::{Factors, New};
 
 pub const BLOCK: u64 = 2880;
@@ -180,7 +180,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         overlap: 0,
         table: Some(Table { at, columns, rows, row }),
         levels: Levels::Scales(scales),
-        frequencies,
+        frequencies: Frequencies::listed(frequencies),
     })
 }
 
@@ -228,7 +228,7 @@ pub fn row_for(new: &New, factors: &Factors, row: u64, out: &mut Vec<u8>) {
     out.extend(length.to_be_bytes());
     // The middle of the row.
     out.extend(((row as f64 + 0.5) * length).to_be_bytes());
-    let frequencies = new.frequencies.iter().copied().chain(std::iter::repeat(0.0));
+    let frequencies = new.frequencies.iter().chain(std::iter::repeat(0.0));
     frequencies.take(new.channels as usize).for_each(|number| out.extend(number.to_be_bytes()));
     let all = new.polarizations * new.channels;
     let factors = [(&factors.weights, new.channels, 1f32), (&factors.offsets, all, 0.0), (&factors.scales, all, 1.0)];

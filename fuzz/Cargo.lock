@@ -19,6 +19,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-codecs"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "bzip2",
+ "libdeflater",
+ "lz4_flex",
+ "snap",
+ "zstd-safe",
+]
+
+[[package]]
 name = "bolide-far"
 version = "0.1.0"
 source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
@@ -44,6 +58,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-pack"
+version = "0.1.0"
+source = "git+https://github.com/astroai/bolide?rev=8983c4bdd4722bb80947142a97f5ceb53e170dd0#8983c4bdd4722bb80947142a97f5ceb53e170dd0"
+dependencies = [
+ "bzip2",
+ "crc32fast",
+]
+
+[[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,6 +92,15 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -89,10 +130,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
 
 [[package]]
 name = "libfuzzer-sys"
@@ -103,6 +168,18 @@ dependencies = [
  "arbitrary",
  "cc",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "r-efi"
@@ -123,12 +200,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
+
+[[package]]
+name = "torchhdf5"
+version = "0.1.0"
+source = "git+https://github.com/astroai/torchhdf5?rev=caad73d7bec1e43acd308b9073a456dc6822f7f2#caad73d7bec1e43acd308b9073a456dc6822f7f2"
+dependencies = [
+ "bolide-base",
+ "bolide-codecs",
+ "bolide-far",
+ "bolide-map",
+ "bolide-pack",
+ "libc",
+]
+
+[[package]]
 name = "torchpulsar"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
  "bolide-far",
  "bolide-gather",
+ "torchhdf5",
 ]
 
 [[package]]
@@ -153,4 +250,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

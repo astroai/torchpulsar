@@ -12,8 +12,9 @@ use crate::formats::vdif::Frames;
 use crate::layout::{Blocks, Layout};
 use crate::read::{self, Axis, Numbers, Part, Piece, len, read_into};
 
-/// So many files are open at the same time. Processes can have about 1000, and this may not be the only thing they do.
-const AT_ONCE: usize = 64;
+/// So many files are open at the same time, and those of HDF5 twice. Some systems allow no more than 256 for a process,
+/// and this may not be the only thing it does.
+const AT_ONCE: usize = 32;
 
 /// A file, or several of them with one behind the other.
 pub struct Recording {
@@ -66,12 +67,7 @@ impl Recording {
                     (Some(one), Some(other)) => (one - other).abs() <= 1e-6 * one.abs(),
                     (one, other) => one.is_some() == other.is_some(),
                 }
-                && first.frequencies.len() == layout.frequencies.len()
-                && {
-                    let width = first.frequencies.get(1).map_or(0.0, |second| (second - first.frequencies[0]).abs());
-                    let both = first.frequencies.iter().zip(&layout.frequencies);
-                    both.into_iter().all(|(one, other)| (one - other).abs() <= 0.01 * width.max(1e-6 * one.abs()))
-                };
+                && first.frequencies.are_close(&layout.frequencies);
             if !is_same {
                 return wrong(format!(
                     "{} has other channels, polarizations, bits or steps than the first file, so they are no single \
@@ -241,7 +237,7 @@ impl Recording {
             let within = item.file.with(|open| {
                 self.is_same(&open.layout, i)?;
                 match &open.layout.blocks {
-                    Blocks::Even { .. } => Ok(vec![]),
+                    Blocks::Even { .. } | Blocks::Chunks { .. } => Ok(vec![]),
                     Blocks::Listed(places) => Ok(places
                         .windows(2)
                         .map(|two| two[0].start + two[0].count..two[1].start)

@@ -8,6 +8,7 @@ in Rust, and `import torchpulsar` needs no other package.
 | SIGPROC (`.fil`, `.tim`) | 1, 2, 4, 8, 16 and 32 bits | the same |
 | PSRFITS (`.fits`, `.sf`) | search data and folded pulses, with scales, offsets and weights | search data |
 | GUPPI raw voltages (`.raw`) | 2, 4, 8 and 16 bits, with lost and overlapping blocks | the same, without overlap |
+| HDF5 filterbanks of Breakthrough Listen (`.h5`) | 8 to 64 bits, in any packing that torchhdf5 knows | 8, 16 and 32 bits, packed with bitshuffle and LZ4 |
 | DADA voltages (`.dada`) | 8, 16 and 32 bits, also the heaps of MeerKAT | 8, 16 and 32 bits |
 | VDIF voltages (`.vdif`) | 1 to 8 bits, with threads, and frames that are lost, late or invalid | |
 
@@ -20,6 +21,7 @@ file.header["source_name"], file.start, file.step, file.frequencies  # a day and
 
 file[4096:8192, 0]  # a tensor of the numbers in the file, here uint8
 file[:, 0, 100:164]  # some channels
+file[:, 0, file.channels(1400, 1410)]  # those from 1400 to 1410 MHz, quickly also among millions
 file.read(slice(0, 4096), scaled=True)  # float32, after the scales of PSRFITS or the levels of voltages
 file.crops([0, 900, 5000], (1024,), scaled=True)  # (3, 1024, 1, 1024): windows that begin at these samples
 
@@ -73,6 +75,10 @@ with torchpulsar.create("new.sf", like=file, bits=4) as new:  # or step=, freque
 A file gets its name only when it is complete, and after an error there is none. A number that does not fit into the
 bits is an error. With `like`, you say yourself what is not true any more, such as `step` after `downsample`.
 
+`write("a.h5", file[:], like=file)` makes a file as those of Breakthrough Listen, which blimpy reads, and h5py with
+hdf5plugin. From SIGPROC to HDF5 and back, the whole header comes along, with `src_raj` and `src_dej` as each of the two
+has them.
+
 ## Scales
 
 PSRFITS has a scale, an offset and a weight for each channel in each of its rows. `scaled=True` gives `(number -
@@ -86,7 +92,8 @@ bits.
 
 ## Speed
 
-Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a few runs:
+Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a few runs, for HDF5 with
+`keep_unpacked(0)`, so that nothing comes from the run before:
 
 | | others | torchpulsar |
 | --- | ---: | ---: |
@@ -97,29 +104,35 @@ Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a 
 | GUPPI, 8 bits: 134 million complex numbers | baseband 1071, blimpy 2058 | 105 |
 | DADA, 8 bits: the same | baseband 530 | 50 |
 | VDIF, 2 bits: 67 million numbers | baseband 217 | 27 |
+| HDF5 as blimpy writes it: 134 million floats | blimpy 416, h5py 347 | 50 |
+| 64 windows of 8 samples in 1024 of 65536 channels | h5py 254 | 22 |
 | 65536 samples of 1024 channels for 1024 dispersion measures up to 1000 | sigpyproc 29000 | 600 |
 
 ## What you can rely on
 
 - Numbers equal those of sigpyproc in real files with 1, 2, 4 and 8 bits from Parkes, those of astropy for the scales
   of a PSRFITS file with 4 bits, and those of baseband in the GUPPI, DADA and VDIF files that come with it.
-  Dedispersion, folding and moments equal those of sigpyproc.
+  Dedispersion, folding and moments equal those of sigpyproc. A recording of Voyager 1 by Breakthrough Listen has the
+  same numbers in its two formats, and as in blimpy.
 - The tests write files of all types, and compare random windows. sigpyproc, astropy, baseband and blimpy read what
   torchpulsar writes.
 - A damaged file gives an error, or the numbers that are in it. A recording that was cut off has the samples that are
   whole, whatever its header says. One that still goes on can be read up to the length it had when it was opened.
-- One call reads one version of the file, also while another program writes to it.
+- One call reads one version of the file, also while another program writes to it. On macOS and Windows, that is only
+  sure if the program puts a new file in the place of the old one.
 
 ## What it does not do
 
-It does not read Breakthrough Listen's HDF5, Mark 4 and Mark 5B, folded files of SIGPROC, or time series of PRESTO, and
-it does not write VDIF or folded pulses. Frequencies are those of the first row of PSRFITS. The tests run
-dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has run `ops` on one of NVIDIA yet.
+It does not read Mark 4 and Mark 5B, folded files of SIGPROC, or time series of PRESTO, and it does not write VDIF or
+folded pulses. Like blimpy, it does not look at the dataset `mask` in files of Breakthrough Listen, and
+[torchhdf5](https://github.com/astroai/torchhdf5) reads that one. Frequencies are those of the first row of PSRFITS. The
+tests run dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has run `ops` on one of NVIDIA
+yet.
 
 ## Install and develop
 
-It is not on PyPI. `pip install .` needs Rust 1.89, and `sh module/wheels.sh FOLDER` builds wheels for Linux, macOS and
-Windows. The crate works without Python too, see `src/lib.rs`.
+It is not on PyPI. `pip install .` needs Rust 1.89 and a compiler for C, and `sh module/wheels.sh FOLDER` builds wheels
+for Linux, macOS and Windows. The crate works without Python too, see `src/lib.rs`.
 
     maturin develop --release && pytest
     cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check

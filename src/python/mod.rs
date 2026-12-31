@@ -4,13 +4,14 @@ mod select;
 mod shifts;
 mod write;
 
-use bolide_base::Array;
 use bolide_base::file::Bytes;
 use bolide_base::python::Library;
+use bolide_base::recent;
+use bolide_base::{Array, Error};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyTuple};
 
 use crate::file::File as Source;
 use crate::header::{Header, Value};
@@ -47,7 +48,7 @@ impl Goal {
     }
 }
 
-/// A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA or VDIF, or several of them as one. `file[0:4096]` reads these
+/// A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]` reads these
 /// samples.
 ///
 /// Its axes are samples, polarizations and channels. Folded data have subintegrations instead of samples, and the bins
@@ -125,7 +126,7 @@ impl File {
         self.lens(Numbers::Raw).len()
     }
 
-    /// "sigproc", "psrfits", "guppi", "dada" or "vdif".
+    /// "sigproc", "psrfits", "guppi", "dada", "vdif" or "hdf5".
     #[getter]
     fn format(&self) -> &'static str {
         self.recording.layout.format.name()
@@ -153,7 +154,19 @@ impl File {
     /// the first.
     #[getter]
     fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, &self.recording.layout.frequencies)
+        let all = self.recording.layout.frequencies.iter();
+        // A damaged file can claim to have more channels than there is room for.
+        Vec::<f64>::new()
+            .try_reserve_exact(all.len())
+            .map_err(|_| Error::Memory(format!("there is no room for the frequencies of {} channels", all.len())))?;
+        PyList::new(py, all)
+    }
+
+    /// The channels whose middles are from `low` to `high` MHz, as a slice for an index: `file[:, :, file.channels(1400,
+    /// 1410)]`. Unlike `frequencies`, this is quick for files with millions of channels.
+    fn channels<'py>(&self, py: Python<'py>, low: f64, high: f64) -> PyResult<Bound<'py, PySlice>> {
+        let channels = self.recording.layout.frequencies.within(low, high)?;
+        Ok(PySlice::new(py, channels.start as isize, channels.end as isize, 1))
     }
 
     /// When the first sample began: a day, as a modified Julian date, and the seconds since it began, of the clock
@@ -328,6 +341,13 @@ fn open(source: &Bound<'_, PyAny>, library: Library, device: Option<Bound<'_, Py
     Ok(File { recording, source: source.clone().unbind(), gaps, goal })
 }
 
+/// Keeps no more than so many bytes of unpacked chunks of HDF5, for whoever wants another part of them. That is for all
+/// files together, and 256 MB if nobody says something else. 0 gives all of them back.
+#[pyfunction]
+fn keep_unpacked(bytes: usize) {
+    recent::limit(bytes);
+}
+
 /// Adds everything to a module. It relies on `gil_used` for the tensors.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
@@ -335,5 +355,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<shifts::Shifts>()?;
     module.add_class::<write::Writer>()?;
     module.add_function(wrap_pyfunction!(write::create, module)?)?;
+    module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
     module.add_function(wrap_pyfunction!(open, module)?)
 }

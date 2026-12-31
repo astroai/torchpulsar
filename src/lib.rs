@@ -1,6 +1,6 @@
-//! Reads pulsar and radio burst data straight into the memory of tensors: filterbank files of SIGPROC, PSRFITS, and the
-//! voltages of GUPPI, DADA and VDIF. It writes all of them but VDIF, and adds up the shifted channels that a search for
-//! dispersed pulses needs.
+//! Reads pulsar and radio burst data straight into the memory of tensors: filterbank files of SIGPROC and of Breakthrough
+//! Listen, which are HDF5, PSRFITS, and the voltages of GUPPI, DADA and VDIF. It writes all of them but VDIF, and adds
+//! up the shifted channels that a search for dispersed pulses needs.
 //!
 //! ```no_run
 //! use torchpulsar::file::File;

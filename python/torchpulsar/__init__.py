@@ -1,5 +1,5 @@
-"""Reads and writes pulsar and radio burst data as tensors: filterbank files of SIGPROC and PSRFITS, and the voltages of
-GUPPI, DADA and VDIF.
+"""Reads and writes pulsar and radio burst data as tensors: filterbank files of SIGPROC, PSRFITS and Breakthrough Listen's
+HDF5, and the voltages of GUPPI, DADA and VDIF.
 
 >>> import torchpulsar
 >>> file = torchpulsar.open("search.fil")
@@ -17,9 +17,9 @@ PyTorch.
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ._native import Array, File, Writer, create, open
+from ._native import Array, File, Writer, create, keep_unpacked, open
 
-__all__ = ["Array", "File", "Writer", "create", "open", "write"]
+__all__ = ["Array", "File", "Writer", "create", "keep_unpacked", "open", "write"]
 
 
 def write(

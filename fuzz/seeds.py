@@ -5,13 +5,16 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "tests"))
 
-from files import dada, filterbank, guppi, numbers, psrfits, vdif
+from files import breakthrough, dada, filterbank, guppi, numbers, psrfits, vdif
 
 folder = pathlib.Path(sys.argv[1])
 folder.mkdir(parents=True, exist_ok=True)
 for bits, signed in [(1, False), (2, False), (4, False), (8, False), (8, True), (16, False), (16, True), (32, False)]:
     array = numbers((12, 2, 8), bits, signed=signed)
     (folder / f"{bits}{signed}.fil").write_bytes(filterbank(array, bits, signed=int(signed), tstart=59000.0))
+    if bits >= 8:
+        for i, more in enumerate([{"chunks": (5, 1, 8)}, {"chunks": (4, 2, 3), "codec": "gzip"}, {"codec": None}]):
+            breakthrough(folder / f"{bits}{signed}{i}.h5", array, tstart=59000.0, **more)
     if (bits, signed) != (16, False):
         psrfits(folder / f"{bits}{signed}.fits", array, bits, 3, signed=signed, zero=0.5)
 psrfits(folder / "folded.fits", numbers((3, 2, 4, 8), 16, signed=True), 16, 3)

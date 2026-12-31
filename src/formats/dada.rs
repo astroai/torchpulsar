@@ -3,7 +3,7 @@
 use bolide_base::{DType, Error, Result, Source};
 
 use crate::header::{DAY, Header, Moment, Value, calendar, damaged, day_of, float, joined, number, unsupported, up_to};
-use crate::layout::{Blocks, Format, Last, Layout, Levels, band};
+use crate::layout::{Blocks, Format, Frequencies, Last, Layout, Levels};
 use crate::write::New;
 
 /// The usual size of a header, and the largest one.
@@ -78,7 +78,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         format: Format::Dada,
         step,
         start,
-        frequencies: band(&header, "FREQ", "BW", channels, file),
+        frequencies: Frequencies::band(&header, "FREQ", "BW", channels, file),
         blocks,
         shape: [samples, polarizations, channels, parts],
         last,
