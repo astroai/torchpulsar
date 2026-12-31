@@ -8,7 +8,7 @@ use bolide_base::steady::filled;
 use bolide_base::{Array, Error, Result};
 
 use crate::file::{File, with_all};
-use crate::formats::vdif::Frames;
+use crate::formats::psrfits;
 use crate::layout::{Blocks, Layout};
 use crate::read::{self, Numbers, Part, Piece, Span, len, read_into};
 
@@ -196,6 +196,17 @@ impl Recording {
         Err(Error::File("this is another recording since it was opened. Open it again".into()))
     }
 
+    /// All tables of PSRFITS but the one with the numbers, as the first file has them.
+    pub fn tables(&self) -> Result<Vec<u8>> {
+        self.parts[0].file.with(|open| psrfits::tables_of(&*open.origin).map_err(|error| open.at(error)))
+    }
+
+    /// The columns of the table SUBINT that have numbers, by their names.
+    pub fn columns(&self) -> Vec<&str> {
+        let columns = self.layout.table.iter().flat_map(|table| &table.columns);
+        columns.filter(|column| column.numbers().is_some()).map(|column| &*column.name).collect()
+    }
+
     /// A column of the table SUBINT, with the rows of all files.
     pub fn column(&self, name: &str) -> Result<Array> {
         let mut all: Vec<Array> = vec![];
@@ -243,7 +254,9 @@ impl Recording {
                         .map(|two| two[0].start + two[0].count..two[1].start)
                         .filter(|gap| !gap.is_empty())
                         .collect()),
-                    Blocks::Frames(frames) => lost_frames(open, frames, item.count).map_err(|error| open.at(error)),
+                    Blocks::Frames(frames) => {
+                        frames.lost(&open.origin, item.count / frames.samples).map_err(|error| open.at(error))
+                    }
                 }
             })?;
             for gap in within {
@@ -267,18 +280,4 @@ impl Recording {
     pub fn all(&self) -> Part {
         self.shape().map(Span::all)
     }
-}
-
-/// The samples of all frames that are missing, or that are not valid.
-fn lost_frames(open: &read::Open, frames: &Frames, samples: u64) -> Result<Vec<Range<u64>>> {
-    let there = frames.there(&open.origin, samples / frames.samples)?;
-    let mut lost: Vec<Range<u64>> = vec![];
-    for (place, _) in there.iter().enumerate().filter(|(_, is_there)| !**is_there) {
-        let gap = place as u64 * frames.samples..(place as u64 + 1) * frames.samples;
-        match lost.last_mut() {
-            Some(last) if last.end == gap.start => last.end = gap.end,
-            _ => lost.push(gap),
-        }
-    }
-    Ok(lost)
 }

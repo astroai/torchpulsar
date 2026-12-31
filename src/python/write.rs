@@ -11,24 +11,37 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
 
 use super::File;
-use crate::formats::hdf5;
+use crate::formats::{hdf5, presto, psrfits};
 use crate::header::{Moment, Value};
 use crate::layout::{Format, Frequencies, Last, Layout};
-use crate::write::{self, Factors, New};
+use crate::write::{self, Beside, New};
 
 type Values = Vec<(String, Value)>;
+
+const NO_STEP: &str = "step has to say how many seconds are between two samples";
 
 /// What is known of a new file before its first samples.
 struct Wanted {
     path: PathBuf,
     replaces: bool,
     format: Format,
-    step: f64,
+    /// The seconds from one sample to the next, or of a subintegration, and those of another file.
+    step: Option<f64>,
+    usual_step: Option<f64>,
+    /// The seconds of a turn, for folded pulses, and those of another file.
+    period: Option<f64>,
+    usual_period: Option<(f64, u64)>,
+    /// Whole tables of another file with folded pulses.
+    tables: Option<Vec<u8>>,
     start: Option<Moment>,
     frequencies: Frequencies,
+    /// Whether they and the header are of the same file.
+    has_band: bool,
     bits: Option<u64>,
     /// The type and the bits of the numbers of another file, which are used if they fit.
     like: Option<(DType, u64)>,
+    /// How many polarizations it has, and what it says about them.
+    poles: Option<(u64, Value)>,
     headers: [Values; 2],
     block: Option<u64>,
 }
@@ -106,20 +119,20 @@ fn bytes_of(view: &View) -> Result<std::borrow::Cow<'_, [u8]>> {
     Ok(bytes.into())
 }
 
-fn factors_of(numbers: Option<Bound<'_, PyAny>>, name: &'static str) -> PyResult<Vec<f32>> {
-    let Some(numbers) = numbers else { return Ok(vec![]) };
-    let view = view_of(&numbers, name)?;
-    let bytes = bytes_of(&view)?;
-    match view.dtype() {
-        DType::Float32 => Ok(bytes.as_chunks().0.iter().map(|bytes| f32::from_ne_bytes(*bytes)).collect()),
-        DType::Float64 => Ok(bytes.as_chunks().0.iter().map(|bytes| f64::from_ne_bytes(*bytes) as f32).collect()),
-        dtype => Err(PyTypeError::new_err(format!("{name} has to be floats, and not {}", dtype.name()))),
-    }
+/// The numbers of a column of PSRFITS.
+fn beside(numbers: &Bound<'_, PyAny>, name: &str) -> PyResult<Beside> {
+    let view = view_of(numbers, "columns")?;
+    Ok(Beside {
+        name: name.into(),
+        dtype: view.dtype(),
+        shape: view.shape().to_vec(),
+        bytes: bytes_of(&view)?.into_owned(),
+    })
 }
 
 impl Wanted {
     /// Begin the file, now that its first samples are here.
-    fn begin(self, view: &View) -> Result<write::Writer> {
+    fn begin(self, view: &View, beside: &[Beside]) -> Result<write::Writer> {
         let (dtype, is_complex) = match view.dtype() {
             DType::Complex64 => (DType::Float32, true),
             dtype => (dtype, false),
@@ -128,28 +141,68 @@ impl Wanted {
         if is_complex {
             shape.push(2);
         }
-        let (samples, polarizations, channels, parts) = match shape[..] {
-            [samples, polarizations, channels] => (samples, polarizations, channels, 1),
-            [samples, polarizations, channels, 2] => (samples, polarizations, channels, 2),
+        let (samples, polarizations, channels, parts, bins) = match shape[..] {
+            [samples, polarizations, channels] => (samples, polarizations, channels, 1, None),
+            [samples, polarizations, channels, bins] if self.format == Format::Psrfits && !is_complex => {
+                (samples, polarizations, channels, 1, Some(bins))
+            }
+            [samples, polarizations, channels, 2] => (samples, polarizations, channels, 2, None),
             _ => {
                 return Err(Error::Argument(format!(
                     "a recording has the axes samples, polarizations and channels, and for voltages a last one with the \
-                     real and the imaginary part, unless they are complex. These numbers have the shape {:?}",
+                     real and the imaginary part, unless they are complex. Folded pulses, which PSRFITS has, are \
+                     subintegrations, polarizations, channels and bins. These numbers have the shape {:?}",
                     view.shape()
                 )));
             }
         };
+        let has = |name: &str| beside.iter().any(|one| one.name.eq_ignore_ascii_case(name));
+        let step = match self.step.or(self.usual_step.filter(|_| bins.is_none())) {
+            Some(step) => step,
+            // Nobody asks for it.
+            None if bins.is_some() && has("TSUBINT") && has("OFFS_SUB") => 1.0,
+            None if bins.is_some() => {
+                return Err(Error::Argument("step has to say how many seconds a subintegration has".into()));
+            }
+            None => return Err(Error::Argument(NO_STEP.into())),
+        };
+        let each = beside.iter().find(|one| one.name.eq_ignore_ascii_case("PERIOD"));
+        let first = each.and_then(|one| match one.dtype {
+            DType::Float32 => one.bytes.first_chunk().map(|first| f32::from_ne_bytes(*first).into()),
+            _ => one.bytes.first_chunk().map(|first| f64::from_ne_bytes(*first)),
+        });
+        // Those of another file still are true if it has as many bins.
+        let usual = self.usual_period.filter(|(_, before)| Some(*before) != bins).map(|(period, _)| period);
+        // Some programs write 0 if they do not know it.
+        let period = first.filter(|period| *period != 0.0).or(self.period).or(usual);
+        if bins.is_some() && period.is_none() && self.tables.is_none() {
+            return Err(Error::Argument(
+                "these four axes stand for folded pulses, and period has to say how many seconds a turn has".into(),
+            ));
+        }
+        let mut headers = self.headers;
+        if let Some((_, kind)) = self.poles.filter(|(count, _)| *count == polarizations)
+            && !headers[1].iter().any(|(name, _)| name == "POL_TYPE")
+        {
+            headers[1].push(("POL_TYPE".into(), kind));
+        }
         let mut new = New {
             format: self.format,
             polarizations,
             channels,
             parts,
+            bins,
             dtype,
             bits: self.bits.unwrap_or(dtype.size() as u64 * 8),
-            step: self.step,
+            step,
+            period,
+            has_period: self.period.is_some() || has("PERIOD"),
+            columns: psrfits::more_columns(beside, bins.is_some())?,
+            tables: self.tables.unwrap_or_default().into(),
             start: self.start,
             frequencies: self.frequencies,
-            headers: self.headers,
+            has_band: self.has_band,
+            headers,
             block: 1,
         };
         if let (None, Some((like, bits))) = (self.bits, self.like)
@@ -158,7 +211,7 @@ impl Wanted {
             let usual = std::mem::replace(&mut new.bits, bits);
             new.bits = if new.has() { bits } else { usual };
         }
-        new.block = self.block.unwrap_or_else(|| new.best_block(samples));
+        new.block = self.block.unwrap_or_else(|| if bins.is_some() { 1 } else { new.best_block(samples) });
         write::Writer::create(&self.path, new, self.replaces)
     }
 }
@@ -167,33 +220,46 @@ impl Wanted {
 impl Writer {
     /// Write more samples, as a tensor with the axes that `File` has. `scale` and `offset` have a number for each
     /// channel of each polarization, and `weights` one for each channel: they become `DAT_SCL`, `DAT_OFFS` and `DAT_WTS`
-    /// of PSRFITS, and the other formats have none.
-    #[pyo3(signature = (data, *, scale=None, offset=None, weights=None))]
+    /// of PSRFITS, and the other formats have none. They are for all of these samples, or have a row for each row of the
+    /// table: that is a `block` of samples, or a subintegration of folded pulses.
+    ///
+    /// `columns` has more of these for PSRFITS, as `File.column` gives them: `{"TEL_AZ": …, "OFFS_SUB": …}`. All parts of
+    /// a file need the same ones.
+    #[pyo3(signature = (data, *, scale=None, offset=None, weights=None, columns=None))]
     fn write(
         &self,
         data: &Bound<'_, PyAny>,
         scale: Option<Bound<'_, PyAny>>,
         offset: Option<Bound<'_, PyAny>>,
         weights: Option<Bound<'_, PyAny>>,
+        columns: Option<Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let view = view_of(data, "data")?;
-        let factors = Factors {
-            scales: factors_of(scale, "scale")?,
-            offsets: factors_of(offset, "offset")?,
-            weights: factors_of(weights, "weights")?,
-        };
+        let mut all = vec![];
+        for (numbers, name) in [(scale, "DAT_SCL"), (offset, "DAT_OFFS"), (weights, "DAT_WTS")] {
+            if let Some(numbers) = numbers {
+                all.push(beside(&numbers, name)?);
+            }
+        }
+        for (name, numbers) in columns.iter().flatten() {
+            all.push(beside(&numbers, &name.extract::<String>()?)?);
+        }
         away(data.py(), || {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let samples = view.shape().first().map_or(0, |samples| *samples as u64);
+            let mut ready = None;
             if let State::Open(writer) = &*state {
                 writer.check(view.shape(), view.dtype())?;
+                ready = Some(writer.beside(samples, std::mem::take(&mut all))?);
             }
             // After any other error, nobody can go on: some of the samples may be in the file.
             let mut writer = match std::mem::replace(&mut *state, State::Closed) {
-                State::Begun(wanted) => Box::new(wanted.begin(&view)?),
+                State::Begun(wanted) => Box::new(wanted.begin(&view, &all)?),
                 State::Open(writer) => writer,
                 State::Closed => return Err(Error::Argument("this file is closed".into())),
             };
-            writer.append(&bytes_of(&view)?, factors)?;
+            let beside = ready.map_or_else(|| writer.beside(samples, all), Ok)?;
+            writer.append(&bytes_of(&view)?, beside)?;
             *state = State::Open(writer);
             Ok(())
         })
@@ -236,7 +302,10 @@ impl Writer {
 /// Begin a new recording, whose samples come later with `Writer.write`.
 ///
 /// The ending of `path` says what file it is, or `format` does: "sigproc" (.fil and .tim), "psrfits" (.fits and .sf),
-/// "guppi" (.raw), "dada", or "hdf5" (.h5) for a filterbank as those of Breakthrough Listen, packed without loss.
+/// "guppi" (.raw), "dada", "vdif", or "hdf5" (.h5) for a filterbank as those of Breakthrough Listen, packed without
+/// loss. VDIF needs a `start`, and has the numbers from 0 to 2^bits - 1 that `File` reads from it. "presto" (.dat) is
+/// for a time series of a single channel, and writes its header into `.inf` beside it. There, `frequencies` are those of
+/// the channels that were added up, and `header={"DM": …}` says how.
 ///
 /// `step` is in seconds, and `frequencies` has the middle of each channel in MHz. `start` is when the first sample began:
 /// a day, as a modified Julian date, and the seconds since then, or a single such date with less precision. All of these
@@ -246,12 +315,18 @@ impl Writer {
 /// is not used, because the numbers themselves and these arguments say so.
 ///
 /// The numbers have the `bits` of their type if nothing else is given. `block` is how many samples are in a row of
-/// PSRFITS, in a block of GUPPI or in a chunk of HDF5.
+/// PSRFITS, in a block of GUPPI, in a frame of VDIF or in a chunk of HDF5.
+///
+/// PSRFITS (also .ar, .rf and .cf) has folded pulses as well: subintegrations, polarizations, channels and bins, as
+/// `ops.fold` makes them. `step` is how long a subintegration is then, unless `Writer.write` gets the columns TSUBINT and
+/// OFFS_SUB, and `period` is the seconds of a turn. If it is `like` a file with folded pulses, it also has the other tables of
+/// that, such as the ephemeris and the predicted phases, and `period` is not needed.
 #[pyfunction]
 #[pyo3(signature = (path, *, like=None, step=None, frequencies=None, start=None, bits=None, header=None,
-                    subint_header=None, block=None, format=None, overwrite=false))]
+                    subint_header=None, block=None, format=None, overwrite=false, period=None))]
 #[expect(clippy::too_many_arguments, reason = "they have names in Python")]
 pub fn create(
+    py: Python<'_>,
     path: PathBuf,
     like: Option<Bound<'_, File>>,
     step: Option<f64>,
@@ -263,21 +338,30 @@ pub fn create(
     block: Option<u64>,
     format: Option<String>,
     overwrite: bool,
+    period: Option<f64>,
 ) -> PyResult<Writer> {
     let wrong = |text: &str| Err(PyValueError::new_err(text.to_owned()));
     let ending = path.extension().and_then(|ending| ending.to_str());
     let Some(format) = format.as_deref().or(ending).and_then(Format::of) else {
         return wrong(
-            "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\" or \"hdf5\", if the name does not say so",
+            "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\", \"vdif\", \"presto\" or \"hdf5\", if the name does not say so",
         );
     };
-    if format == Format::Vdif {
-        return Err(Error::Unsupported("nobody has taught us yet to write VDIF".into()).into());
+    if matches!(format, Format::Mark5b | Format::Mark4 | Format::Prepfold) {
+        return Err(Error::Unsupported(format!("nothing here writes {}", format.name())).into());
     }
-    let like: Option<&Layout> = like.as_ref().map(|file| &*file.get().recording.layout);
-    let Some(step) = step.or(like.and_then(|like| like.step)) else {
-        return wrong("step has to say how many seconds are between two samples");
-    };
+    let recording = like.as_ref().map(|file| &file.get().recording);
+    let like: Option<&Layout> = recording.map(|recording| &*recording.layout);
+    let is_folded = like.is_some_and(|like| like.last == Last::Bins);
+    // The first samples of PSRFITS show whether they are folded pulses. Those have another step.
+    let usual_step = like.and_then(|like| like.step);
+    if format != Format::Psrfits && step.or(usual_step).is_none() {
+        return wrong(NO_STEP);
+    }
+    if format != Format::Psrfits && period.is_some() {
+        return wrong("only PSRFITS has folded pulses, which have a period");
+    }
+    let has_band = frequencies.is_none() && like.is_some_and(|like| like.format == format);
     let frequencies = match (frequencies, like) {
         (Some(all), _) => Frequencies::listed(all),
         (None, Some(like)) => like.frequencies.clone(),
@@ -303,19 +387,48 @@ pub fn create(
     match like.map(|like| (like.format, format, &like.headers[0])) {
         Some((Format::Sigproc, Format::Hdf5, header)) => headers[0] = hdf5::from_sigproc(header),
         Some((Format::Hdf5, Format::Sigproc, header)) => headers[0] = hdf5::to_sigproc(header),
+        Some((Format::Sigproc, Format::Presto, header)) => headers[0] = presto::from_sigproc(header),
         _ => (),
     }
     if format != Format::Psrfits && subint_header.is_some() {
         return wrong("only PSRFITS has a subint_header");
     }
+    // Without some of them, it is of another kind.
+    let poles = headers[1].extract_if(.., |(name, _)| name == "POL_TYPE").next().map(|(_, kind)| kind);
+    let poles = like.map(|like| like.shape[1]).zip(poles);
     for (header, more) in headers.iter_mut().zip([header, subint_header]) {
         add(header, more.as_ref())?;
     }
-    // The bins of folded data and lost samples have no place in these files.
-    if like.is_some_and(|like| like.last == Last::Bins) {
-        return wrong("folded data have no samples, so a recording cannot be like them");
+    let (mut tables, mut usual_period, mut period) = (None, None, period);
+    if let (Some(recording), true) = (recording, is_folded && format == Format::Psrfits) {
+        let (layout, bins) = (&recording.layout, recording.layout.shape[3]);
+        if layout.format == Format::Psrfits {
+            tables = Some(away(py, || recording.tables())?);
+            let step = layout.headers[1].float("TBIN").filter(|step| *step > 0.0);
+            usual_period = step.map(|step| (step * bins as f64, bins));
+        } else {
+            // A file of PRESTO has the turns in a second.
+            period = period.or(layout.headers[0].float("fold_p1").filter(|turns| *turns > 0.0).map(f64::recip));
+        }
     }
     let like = like.map(|like| (like.dtype, like.bits));
-    let wanted = Wanted { path, replaces: overwrite, format, step, start, frequencies, bits, like, headers, block };
+    let wanted = Wanted {
+        path,
+        replaces: overwrite,
+        format,
+        step,
+        usual_step,
+        period,
+        usual_period,
+        tables,
+        start,
+        frequencies,
+        has_band,
+        bits,
+        like,
+        poles,
+        headers,
+        block,
+    };
     Ok(Writer(Mutex::new(State::Begun(Box::new(wanted)))))
 }

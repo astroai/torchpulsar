@@ -11,6 +11,34 @@ from astropy.io import fits
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available() + ["mps"] * torch.backends.mps.is_available()
 
 
+#: From an archive of the Long Wavelength Array, but with fewer samples.
+INF = """ Data file name without suffix          =  drx_60319_DM9.183020_topo
+ Telescope used                         =  LWA
+ Instrument used                        =  DRX
+ Object being observed                  =  B1112+50
+ J2000 Right Ascension (hh:mm:ss.ssss)  =  11:15:38.4000
+ J2000 Declination     (dd:mm:ss.ssss)  =  50:30:12.3000
+ Data observed by                       =  a = b
+ Epoch of observation (MJD)             =  60319.444186337293104
+ Barycentered?           (1 yes, 0 no)  =  0
+ Number of bins in the time series      =  1000
+ Width of each time series bin (sec)    =  5.22448979591837e-05
+ Any breaks in the data? (1 yes, 0 no)  =  1
+ On/Off bin pair #  1                   =  0          , 899
+ On/Off bin pair #  2                   =  999        , 999
+ Type of observation (EM band)          =  Radio
+ Beam diameter (arcsec)                 =  0
+ Dispersion measure (cm-3 pc)           =  9.18302
+ Central freq of low channel (Mhz)      =  25.2999999745
+ Total bandwidth (Mhz)                  =  19.6
+ Number of channels                     =  1024
+ Channel bandwidth (Mhz)                =  0.019140625
+ Data analyzed by                       =  pulsar
+ Any additional notes:
+    2 polns were summed.  Samples have 8 bits.
+"""
+
+
 def numbers(shape, bits, seed=0, signed=False):
     random = np.random.default_rng(seed)
     if bits == 32:
@@ -129,7 +157,28 @@ def card(name, value):
     return f"{name:<8}= {text:>20}".ljust(80).encode()
 
 
-def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=False, **more):
+def pfd(array, statistics, *, order="<", tried=(3, 5, 7), channels=32, has_place=True, **more):
+    """Folded pulses of (parts, subbands, bins) as prepfold writes them, with seven numbers for each of its profiles."""
+    parts, subbands, bins = array.shape
+    data = struct.pack(order + "12i", *tried, subbands, parts, bins, channels, 1, 2, 1, 1, 1)
+    for text in (b"a.fil", b"PSR_B0000+00", b"GBT", b"a.pfd.ps/CPS"):
+        data += struct.pack(order + "i", len(text)) + text
+    if has_place:
+        data += b"11:15:38.4000".ljust(16, b"\0") + b"-50:30:12.29".ljust(16, b"\0")
+    known = {"tepoch": 59000.25, "bepoch": 59001.5, "lofreq": 1200.0, "chan_wid": 0.5, "bestdm": 56.5, "fold_p1": 2.0}
+    known |= more
+    names = "dt startT endT tepoch bepoch avgvoverc lofreq chan_wid bestdm".split()
+    for name in names + [f"{kind}_{i}" for kind in ("topo", "bary", "fold") for i in ("pow", "p1", "p2", "p3")]:
+        # The strength is a float in a place for two of them.
+        if name.endswith("pow"):
+            data += struct.pack(order + "fi", known.get(name, 0.0), 77)
+        else:
+            data += struct.pack(order + "d", known.get(name, 0.0))
+    data += struct.pack(order + "7d", *range(7)) + np.arange(sum(tried)).astype(order + "f8").tobytes()
+    return data + array.astype(order + "f8").tobytes() + statistics.astype(order + "f8").tobytes()
+
+
+def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=False, packets=4, **more):
     """A raw file of (samples, polarizations, channels, 2), with so many samples in a block."""
     count, polarizations, channels, _ = array.shape
     packet = samples // 4
@@ -146,10 +195,10 @@ def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=Fal
         if by_time:
             block = block.transpose(0, 2, 1, 3)
         # Headers do not have the same length everywhere.
-        header = start | {"PKTIDX": i * 4 + more.get("PKTIDX", 0)} | ({"NEWS": "x"} if i == 5 else {})
+        header = start | {"PKTIDX": i * packets + more.get("PKTIDX", 0)} | ({"NEWS": "x"} if i == 5 else {})
         header = b"".join(card(name, value) for name, value in header.items()) + b"END".ljust(80)
         header += b" " * (-len(header) % 512 if direct else 0)
-        data += header + pack(block, bits, "big")
+        data += header + pack(block, bits, "little" if bits == 2 else "big")
     return data
 
 
@@ -191,3 +240,62 @@ def vdif(
     if order is not None:
         frames = [frames[i] for i in order(len(frames))]
     return b"".join(frames)
+
+
+def coded(number, digits):
+    """Each digit in four bits."""
+    return int(str(number).zfill(digits)[-digits:], 16)
+
+
+def mark5b(array, bits, rate, *, first=0, lost=(), invalid=(), date=(821, 86399), before=b""):
+    """Codes of (samples, 1, channels) as a Mark 5B recorder writes them, with so many frames in a second."""
+    payload = np.frombuffer(pack(array, bits, "little"), "u1").reshape(-1, 10000)
+    data = before
+    for i, numbers in enumerate(payload):
+        number = first + i
+        day, second = date[0] + (date[1] + number // rate) // 86400, (date[1] + number // rate) % 86400
+        words = [0xABADDEED, 0xBEAD << 16 | number % rate, coded(day, 3) << 20 | coded(second, 5)]
+        words += [coded(number % rate * 10000 // rate, 4) << 16]
+        if i not in lost:
+            data += struct.pack("<4I", *words) + (b"\x44\x33\x22\x11" * 2500 if i in invalid else numbers.tobytes())
+    return data
+
+
+def mark4(array, tracks, fan, bits, *, rate=400, lost=(), invalid=(), noise=0, order=None, date=(9, 365, 86399.0)):
+    """Codes of (samples, 1, channels), with a bit of each track at a time. The channels are in the order of the first
+    track that each one has."""
+    each = 1 if tracks == 16 else 2
+    # The tracks of channels, by sample and bit. Neighbours belong to different channels.
+    places = np.arange(tracks).reshape(-1, 32 if tracks == 64 else tracks)
+    places = places.reshape(len(places), -1, bits, fan, each).transpose(0, 4, 1, 3, 2).reshape(-1, fan, bits)
+    if order is not None:
+        places = order[places]
+        places = places[sorted(range(len(places)), key=lambda i: (lambda t: (t // 32, t % 2, t))(places[i, 0, 0]))]
+    channels = len(places)
+    assert array.shape[2] == channels and tracks == channels * bits * fan
+    whole = array.reshape(-1, 20000, fan, channels)
+    data = b""
+    for i, numbers in enumerate(whole):
+        on = np.zeros((20000, tracks), "u1")
+        head = np.zeros((5, tracks), "u4")
+        year, day, seconds = date
+        seconds += i / rate
+        year, day, seconds = (year, day, seconds) if seconds < 86400 else ((year + 1) % 10, 1, seconds - 86400)
+        steps = round(seconds % 1 * 800)
+        head[2] = 0xFFFFFFFF
+        head[3] = year << 28 | coded(day, 3) << 16 | coded(int(seconds) // 3600, 2) << 8
+        head[3] |= coded(int(seconds) // 60 % 60, 2)
+        head[4] = coded(int(seconds) % 60, 2) << 24 | coded(steps * 5 // 4, 3) << 12
+        for (channel, sample, bit), track in np.ndenumerate(places):
+            on[:, track] = numbers[:, sample, channel] >> (bits - 1 - bit) & 1
+            head[1, track] = sample << 22 | (bit == 1) << 21 | (channel % 2) << 20 | (channel // 2 % 16) << 16 | 0x6C
+        if i in invalid:
+            head[1, 3] |= 1 << 12
+        on[:160] = (head[:, None] >> np.arange(31, -1, -1)[None, :, None] & 1).reshape(160, tracks)
+        if i and noise:
+            # Tapes have wrong bits, also in the headers, but not many at the same time.
+            random = np.random.default_rng(i)
+            on[np.arange(96, 156), random.integers(0, tracks, 60)] ^= 1
+        if i not in lost:
+            data += np.packbits(on, axis=1, bitorder="little").tobytes()
+    return data

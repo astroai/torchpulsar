@@ -3,12 +3,13 @@
 use std::fs;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bolide_base::publish::Draft;
 use bolide_base::{DType, Error, Result, pool};
 use bolide_gather::{Block, Encoding, scatter, swap};
 
-use crate::formats::{dada, guppi, hdf5, psrfits, sigproc};
+use crate::formats::{dada, guppi, hdf5, presto, psrfits, sigproc, vdif};
 use crate::header::{Moment, Value, unsupported};
 use crate::layout::{Format, Frequencies};
 
@@ -26,15 +27,26 @@ pub struct New {
     pub channels: u64,
     /// Two for the real and the imaginary part of a voltage, and otherwise one.
     pub parts: u64,
+    /// The bins of folded pulses, and otherwise one. Only PSRFITS has them, and a sample is a subintegration there.
+    pub bins: Option<u64>,
     pub dtype: DType,
     pub bits: u64,
     /// Seconds from one sample to the next.
     pub step: f64,
     pub start: Option<Moment>,
     pub frequencies: Frequencies,
+    /// Whether the header is of another PSRFITS file with the same channels.
+    pub has_band: bool,
     /// More values for the header, and for PSRFITS also for that of the table SUBINT. Those that say how the numbers
     /// lie come from the numbers.
     pub headers: [Vec<(String, Value)>; 2],
+    /// The seconds of a turn, for folded pulses, and whether each row has them. Older files do not say it.
+    pub period: Option<f64>,
+    pub has_period: bool,
+    /// More columns of PSRFITS than each file has: their names, how many numbers a row has, and their type.
+    pub columns: Vec<(String, u64, DType)>,
+    /// Whole tables of another file, for PSRFITS.
+    pub tables: Arc<Vec<u8>>,
     /// So many samples are in a block, in a row of PSRFITS, or in a chunk of HDF5. The others have no blocks.
     pub block: u64,
 }
@@ -42,7 +54,7 @@ pub struct New {
 impl New {
     /// The numbers of a sample.
     pub fn sample(&self) -> u64 {
-        self.polarizations * self.channels * self.parts
+        self.polarizations * self.channels * self.parts * self.bins.unwrap_or(1)
     }
 
     /// The bytes that so many samples take in the file.
@@ -75,7 +87,7 @@ impl New {
     /// Whether files of this format can have such numbers.
     pub fn has(&self) -> bool {
         match (self.format, self.dtype, self.bits) {
-            (Format::Sigproc, DType::UInt8, 1 | 2 | 4 | 8)
+            (Format::Sigproc | Format::Vdif, DType::UInt8, 1 | 2 | 4 | 8)
             | (Format::Sigproc, DType::Int8, 8)
             | (Format::Sigproc, DType::UInt16 | DType::Int16, 16)
             | (Format::Psrfits, DType::UInt8, 1 | 2 | 4 | 8)
@@ -84,7 +96,8 @@ impl New {
             | (Format::Dada, DType::Int8, 8) => true,
             (Format::Guppi, DType::UInt8, 2) | (Format::Guppi, DType::Int8, 4 | 8) => self.parts == 2,
             (Format::Guppi, DType::Int16, 16) => self.parts == 2,
-            (Format::Sigproc | Format::Psrfits | Format::Dada | Format::Hdf5, DType::Float32, 32) => true,
+            (Format::Sigproc | Format::Psrfits | Format::Dada | Format::Hdf5, DType::Float32, 32)
+            | (Format::Presto, DType::Float32, 32) => true,
             (Format::Hdf5, DType::UInt8 | DType::Int8, 8) | (Format::Hdf5, DType::UInt16 | DType::Int16, 16) => true,
             _ => false,
         }
@@ -107,14 +120,25 @@ impl New {
                 self.format.name()
             ));
         }
-        let sample = self.polarizations.checked_mul(self.channels).and_then(|count| count.checked_mul(self.parts * 64));
+        if self.bins.is_some() {
+            if !matches!(self.dtype, DType::Int16 | DType::Float32) || self.bits != self.dtype.size() as u64 * 8 {
+                return unsupported("folded pulses are int16 or float32. ops.quantize makes whole numbers of floats");
+            }
+            if self.period.is_some_and(|period| !(period > 0.0 && period.is_finite())) || self.block != 1 {
+                return wrong("folded pulses need a period of more than 0 seconds, and have no blocks".into());
+            }
+        }
+        let last = self.bins.unwrap_or(1).checked_mul(self.parts * 64);
+        let sample = self.polarizations.checked_mul(self.channels).and_then(|count| count.checked_mul(last?));
         if sample.is_none_or(|bits| bits == 0 || bits > 1 << 40) {
             return wrong("there are no channels, or too many".into());
         }
-        if !(self.sample() * self.bits).is_multiple_of(8) {
+        if self.format != Format::Vdif && !(self.sample() * self.bits).is_multiple_of(8) {
             return unsupported("a sample has to end with a whole byte");
         }
-        if let Some(count) = self.frequencies.count().filter(|count| *count != self.channels) {
+        // A time series of PRESTO has those that were added up.
+        let count = self.frequencies.count().filter(|_| self.format != Format::Presto);
+        if let Some(count) = count.filter(|count| *count != self.channels) {
             return wrong(format!("there are {count} frequencies for {} channels", self.channels));
         }
         if !self.frequencies.are_finite() || !(self.step > 0.0 && self.step.is_finite()) {
@@ -123,7 +147,11 @@ impl New {
         if self.block == 0 || self.bytes(1).checked_mul(self.block).is_none_or(|bytes| bytes > 1 << 40) {
             return wrong(format!("a block cannot have {} samples", self.block));
         }
-        Ok(())
+        match self.format {
+            Format::Vdif => vdif::check(self),
+            Format::Presto => presto::check(self),
+            _ => Ok(()),
+        }
     }
 
     /// How many samples are best in a block, if somebody writes so many at once. All blocks are complete then, unless
@@ -131,6 +159,9 @@ impl New {
     pub fn best_block(&self, samples: u64) -> u64 {
         if self.format == Format::Hdf5 {
             return hdf5::best_block(self);
+        }
+        if self.format == Format::Vdif {
+            return vdif::best_block(self, samples);
         }
         // Programs read and write one of them at a time.
         let (bytes, most) = if self.format == Format::Guppi { (1 << 25, u64::MAX) } else { (1 << 22, 8192) };
@@ -145,7 +176,7 @@ impl New {
     }
 
     fn has_blocks(&self) -> bool {
-        matches!(self.format, Format::Psrfits | Format::Guppi)
+        matches!(self.format, Format::Psrfits | Format::Guppi | Format::Vdif)
     }
 
     /// What is in front of the first block, for so many samples in all.
@@ -153,9 +184,14 @@ impl New {
         match self.format {
             Format::Sigproc => sigproc::header_for(self),
             Format::Psrfits => psrfits::header_for(self, samples),
-            Format::Guppi => Ok(vec![]),
+            // Each of their blocks has one of its own.
+            Format::Guppi | Format::Vdif => Ok(vec![]),
             Format::Dada => dada::header_for(self, samples),
-            Format::Vdif => unsupported("nobody has taught us yet to write VDIF"),
+            Format::Mark5b | Format::Mark4 | Format::Prepfold => {
+                unsupported(format!("nothing here writes {}", self.format.name()))
+            }
+            // It is in a file of its own.
+            Format::Presto => Ok(vec![]),
             Format::Hdf5 => unreachable!("torchhdf5 writes these"),
         }
     }
@@ -168,9 +204,10 @@ impl New {
         let [polarizations, channels, parts] = [self.polarizations, self.channels, self.parts];
         // So many numbers are between two neighbours on each axis in the file, if that is not as in tensors.
         let strides = match self.format {
-            Format::Sigproc | Format::Psrfits | Format::Vdif | Format::Hdf5 => None,
             Format::Dada => Some([self.sample(), parts, polarizations * parts]),
             Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
+            Format::Vdif => Some([channels * parts, channels * parts * samples, parts]),
+            _ => None,
         };
         let first = out.len();
         let mut turned = vec![];
@@ -195,7 +232,12 @@ impl New {
             out.extend_from_slice(numbers);
         }
         if self.bits < 8 {
-            return pack(numbers, self.bits, self.dtype == DType::Int8, self.format != Format::Sigproc, out);
+            let is_big = match self.format {
+                Format::Sigproc | Format::Vdif => false,
+                Format::Guppi => self.bits == 4,
+                _ => true,
+            };
+            return pack(numbers, self.bits, self.dtype == DType::Int8, is_big, out);
         }
         swap(&mut out[first..], swapped);
         Ok(())
@@ -232,20 +274,41 @@ fn put<const N: usize>(numbers: &[u8], places: [u8; N], highest: u8, out: &mut V
     }));
 }
 
-/// What PSRFITS has beside the numbers: `(number - ZERO_OFF) * scale + offset`, and the weight of each channel. Empty
-/// ones stand for 1, 0 and 1.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Factors {
-    /// For each channel of each polarization.
-    pub scales: Vec<f32>,
-    pub offsets: Vec<f32>,
-    /// For each channel.
-    pub weights: Vec<f32>,
+/// Numbers of a column that PSRFITS has beside those of the samples, for one row or for several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beside {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    /// As they are in memory.
+    pub bytes: Vec<u8>,
+}
+
+/// The same as the file has them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cells {
+    pub name: String,
+    /// The bytes of a row.
+    pub size: usize,
+    /// Of one row, which is for all of them, or of each.
+    pub bytes: Vec<u8>,
+}
+
+impl Cells {
+    pub fn row(&self, row: usize) -> &[u8] {
+        let is_same = self.bytes.len() == self.size;
+        &self.bytes[if is_same { 0 } else { row * self.size }..][..self.size]
+    }
 }
 
 /// Where the numbers go.
 enum Sink {
-    Plain { draft: Draft, file: fs::File },
+    Plain {
+        draft: Draft,
+        file: fs::File,
+        /// For PRESTO, the file with the header.
+        other: Option<(Draft, fs::File)>,
+    },
     Hdf5(torchhdf5::Writer),
 }
 
@@ -258,7 +321,8 @@ pub struct Writer {
     blocks: u64,
     /// The samples of a block that is not complete yet.
     pending: Vec<u8>,
-    factors: Factors,
+    /// What its row has beside them.
+    beside: Vec<Cells>,
 }
 
 impl Writer {
@@ -271,15 +335,19 @@ impl Writer {
             let header = new.header(0)?;
             let (draft, mut file) = Draft::new(path, replaces, ".torchpulsar").map_err(failed)?;
             file.write_all(&header).map_err(failed)?;
-            Sink::Plain { draft, file }
+            let other = (new.format == Format::Presto).then(|| path.with_extension("inf"));
+            let other =
+                other.map(|path| Draft::new(&path, replaces, ".torchpulsar").map_err(|error| Error::io(&path, &error)));
+            Sink::Plain { draft, file, other: other.transpose()? }
         };
-        Ok(Writer { path: path.into(), sink, new, samples: 0, blocks: 0, pending: vec![], factors: Factors::default() })
+        Ok(Writer { path: path.into(), sink, new, samples: 0, blocks: 0, pending: vec![], beside: vec![] })
     }
 
     /// Whether numbers of this type and shape can follow the ones that are there.
     pub fn check(&self, shape: &[usize], dtype: DType) -> Result<()> {
-        let New { polarizations, channels, parts, .. } = self.new;
+        let New { polarizations, channels, parts, bins, .. } = self.new;
         let mut axes = vec![polarizations, channels];
+        axes.extend(bins);
         let is_complex = dtype == DType::Complex64;
         if parts == 2 && !is_complex {
             axes.push(2);
@@ -289,39 +357,42 @@ impl Writer {
         if is_same && is_type {
             return Ok(());
         }
-        Err(Error::Argument("all samples of a file have the same type, polarizations and channels".into()))
+        Err(Error::Argument("all samples of a file have the same type, polarizations, channels and bins".into()))
     }
 
-    /// Write more samples: all numbers of the first one, with its polarizations, channels and parts, and so on.
-    pub fn append(&mut self, numbers: &[u8], factors: Factors) -> Result<()> {
-        let sample = self.new.sample() as usize * self.new.dtype.size();
-        if !numbers.len().is_multiple_of(sample) {
-            return Err(Error::Argument("the last sample is not complete".into()));
+    /// The columns that belong to the next so many samples of PSRFITS, as the file has them: with one row for all of
+    /// them, or one for each.
+    pub fn beside(&self, samples: u64, given: Vec<Beside>) -> Result<Vec<Cells>> {
+        if !given.is_empty() && self.new.format != Format::Psrfits {
+            return Err(Error::Argument("only PSRFITS has scales, offsets and weights, or other columns".into()));
         }
-        let channels = self.new.channels as usize;
-        let all = channels * self.new.polarizations as usize;
-        for (numbers, count) in [(&factors.scales, all), (&factors.offsets, all), (&factors.weights, channels)] {
-            if !numbers.is_empty() && self.new.format != Format::Psrfits {
-                return Err(Error::Argument("only PSRFITS has scales, offsets and weights".into()));
-            }
-            if !numbers.is_empty() && numbers.len() != count {
-                let text = format!("scales and offsets need {all} numbers, and weights {channels}");
-                return Err(Error::Argument(text));
-            }
+        let rows = samples.div_ceil(self.new.block) as usize;
+        let cells = given.into_iter().map(|one| psrfits::cells(&self.new, one, rows)).collect::<Result<Vec<_>>>()?;
+        if self.new.columns.iter().any(|(name, ..)| !cells.iter().any(|cells| cells.name == *name)) {
+            return Err(Error::Argument("each part of the file needs the same columns".into()));
         }
-        if !self.pending.is_empty() && factors != self.factors {
+        if !self.pending.is_empty() && cells != self.beside {
             return Err(Error::Argument(format!(
                 "a row of PSRFITS has {} samples, and all of them the same scales. Write as many at a time",
                 self.new.block
             )));
         }
-        self.factors = factors;
+        Ok(cells)
+    }
+
+    /// Write more samples: all numbers of the first one, with its polarizations, channels and parts, and so on.
+    /// [`Writer::beside`] has made `beside`.
+    pub fn append(&mut self, numbers: &[u8], beside: Vec<Cells>) -> Result<()> {
+        let sample = self.new.sample() as usize * self.new.dtype.size();
+        if !numbers.len().is_multiple_of(sample) {
+            return Err(Error::Argument("the last sample is not complete".into()));
+        }
         self.samples += (numbers.len() / sample) as u64;
         let is_same = self.new.bits >= 8 && (self.new.dtype.size() == 1 || cfg!(target_endian = "little"));
         match &mut self.sink {
             Sink::Hdf5(_) if numbers.is_empty() => return Ok(()),
             Sink::Hdf5(file) => return hdf5::append(file, &self.new, numbers),
-            Sink::Plain { file, .. } if self.new.format == Format::Sigproc && is_same => {
+            Sink::Plain { file, .. } if matches!(self.new.format, Format::Sigproc | Format::Presto) && is_same => {
                 return file.write_all(numbers).map_err(|error| Error::io(&self.path, &error));
             }
             Sink::Plain { .. } => (),
@@ -337,31 +408,42 @@ impl Writer {
                 return Ok(());
             }
             let pending = std::mem::take(&mut self.pending);
-            self.blocks(&[&pending])?;
+            self.blocks(&[&pending], &beside, 0)?;
         }
         let (whole, rest) = numbers.split_at(numbers.len() / block * block);
         let blocks: Vec<&[u8]> = whole.chunks_exact(block).collect();
-        for blocks in blocks.chunks((AT_ONCE as usize / block).max(1)) {
-            self.blocks(blocks)?;
+        let together = (AT_ONCE as usize / block).max(1);
+        // If something was pending, these have only one row.
+        for (i, some) in blocks.chunks(together).enumerate() {
+            self.blocks(some, &beside, i * together)?;
         }
-        if self.new.has_blocks() {
+        if self.new.has_blocks() && !rest.is_empty() {
             self.pending.extend_from_slice(rest);
+            let of = |cells: Cells| Cells { bytes: cells.row(blocks.len()).to_vec(), ..cells };
+            self.beside = beside.into_iter().map(of).collect();
         } else if !rest.is_empty() {
-            self.blocks(&[rest])?;
+            self.blocks(&[rest], &[], 0)?;
         }
         Ok(())
     }
 
-    fn blocks(&mut self, blocks: &[&[u8]]) -> Result<()> {
+    /// `beside` has the first of these blocks at `row`.
+    fn blocks(&mut self, blocks: &[&[u8]], beside: &[Cells], row: usize) -> Result<()> {
         let sample = self.new.sample() * self.new.dtype.size() as u64;
-        let (new, factors, first) = (&self.new, &self.factors, self.blocks);
+        let (new, first) = (&self.new, self.blocks);
         let parts = blocks.iter().enumerate().collect();
         let made = pool::map_each(parts, pool::available(), |(i, numbers): (usize, &&[u8])| {
             let samples = numbers.len() as u64 / sample;
             let mut out = Vec::with_capacity(new.bytes(samples) as usize + 4096);
             match new.format {
-                Format::Psrfits => psrfits::row_for(new, factors, first + i as u64, &mut out),
+                Format::Psrfits => psrfits::row_for(new, beside, row + i, first + i as u64, &mut out),
                 Format::Guppi => out = guppi::header_for(new, first + i as u64)?,
+                Format::Vdif => {
+                    let mut encoded = vec![];
+                    new.encode(numbers, samples, &mut encoded)?;
+                    vdif::frames_for(new, first + i as u64, &encoded, &mut out)?;
+                    return Ok(out);
+                }
                 _ => (),
             }
             new.encode(numbers, samples, &mut out)?;
@@ -382,9 +464,9 @@ impl Writer {
         }
         if !self.pending.is_empty() {
             let sample = self.new.sample() as usize * self.new.dtype.size();
-            if self.new.format == Format::Guppi {
+            if matches!(self.new.format, Format::Guppi | Format::Vdif) {
                 return Err(Error::Argument(format!(
-                    "the last block has only {} of {} samples, and a raw file has no way to say so",
+                    "the last block has only {} of {} samples, and such a file has no way to say so",
                     self.pending.len() / sample,
                     self.new.block
                 )));
@@ -392,12 +474,18 @@ impl Writer {
             // The header says how many samples there are, so nobody takes these for some.
             let mut pending = std::mem::take(&mut self.pending);
             pending.resize(sample * self.new.block as usize, 0);
-            self.blocks(&[&pending])?;
+            let beside = std::mem::take(&mut self.beside);
+            self.blocks(&[&pending], &beside, 0)?;
         }
-        let (draft, mut file) = match self.sink {
+        let (draft, mut file, other) = match self.sink {
             Sink::Hdf5(file) => return hdf5::finish(file, &self.new),
-            Sink::Plain { draft, file } => (draft, file),
+            Sink::Plain { draft, file, other } => (draft, file, other),
         };
+        if let Some((draft, mut file)) = other {
+            let lines = presto::header_for(&self.new, &self.path, self.samples)?;
+            let done = file.write_all(&lines).and_then(|()| draft.publish(file, false));
+            done.map_err(|error| Error::io(&self.path.with_extension("inf"), &error))?;
+        }
         let header = self.new.header(self.samples)?;
         let mut end = vec![];
         if self.new.format == Format::Psrfits {

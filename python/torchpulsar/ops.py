@@ -501,28 +501,39 @@ def boxcars(x: Tensor, widths: Sequence[int], dim: int = 0) -> Tensor:
 
 
 def quantize(
-    x: Tensor, bits: int = 8, *, sigmas: float = 6.0, dim: int = 0, signed: bool = False
+    x: Tensor, bits: int = 8, *, sigmas: float | None = 6.0, dim: int = 0, signed: bool = False
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Whole numbers with few bits instead of floats: `x` is about `numbers * scale + offset`.
 
     All numbers up to `sigmas` standard deviations from the mean along `dim` keep their place, and those further out
-    become the lowest or the highest one. With 4 bits and less it is a smaller range, which is best for noise. `write`
-    takes `scale` and `offset` for PSRFITS. With `signed`, half of the numbers are below 0, as in files with voltages:
-    `torch.view_as_real` gives both parts of complex ones.
+    become the lowest or the highest one. With 4 bits and less it is a smaller range, which is best for noise. With None,
+    it goes from the lowest to the highest number. That is for folded pulses, as in `quantize(profiles, 16, sigmas=None,
+    dim=-1, signed=True)`.
+
+    `write` takes `scale` and `offset` for PSRFITS. With `signed`, half of the numbers are below 0, as in files with
+    voltages: `torch.view_as_real` gives both parts of complex ones.
     """
-    if not 1 <= bits <= 8:
-        raise ValueError("this is for 1 to 8 bits")
+    if not 1 <= bits <= 8 and bits != 16:
+        raise ValueError("this is for 1 to 8 bits, or 16")
     x = _real(x)
     levels = (1 << bits) - 1
-    mean, deviation = x.mean(dim, keepdim=True), x.std(dim, keepdim=True, correction=0)
-    # With few levels, noise loses least if they are closer together (Max 1960).
-    sigmas = min(sigmas, {1: 0.798, 2: 1.494, 3: 2.051, 4: 2.514}.get(bits, sigmas))
-    scale = 2 * sigmas * torch.where(deviation > 0, deviation, 1) / levels
-    offset = mean - scale * levels / 2
+    if sigmas is None:
+        lowest, highest = x.amin(dim, keepdim=True), x.amax(dim, keepdim=True)
+        middle, reach = (lowest + highest) / 2, (highest - lowest) / 2
+    else:
+        middle = x.mean(dim, keepdim=True)
+        # With few levels, noise loses least if they are closer together (Max 1960).
+        reach = min(sigmas, {1: 0.798, 2: 1.494, 3: 2.051, 4: 2.514}.get(bits, sigmas)) * x.std(
+            dim, keepdim=True, correction=0
+        )
+    # If all numbers are the same, one of the levels is exactly there.
+    is_flat = reach <= 0
+    scale = torch.where(is_flat, 1, 2 * reach / levels)
+    offset = middle - scale * torch.where(is_flat, levels // 2, levels / 2)
     numbers = ((x - offset) / scale).round().clamp(0, levels)
     if signed:
-        lowest = 1 << bits - 1
-        numbers, offset = (numbers - lowest).to(torch.int8), offset + scale * lowest
+        half = 1 << bits - 1
+        numbers, offset = (numbers - half).to(torch.int8 if bits <= 8 else torch.int16), offset + scale * half
     else:
-        numbers = numbers.to(torch.uint8)
+        numbers = numbers.to(torch.uint8 if bits <= 8 else torch.uint16)
     return numbers, scale.squeeze(dim), offset.squeeze(dim)
