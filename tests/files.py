@@ -177,7 +177,7 @@ def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=Fal
         header = start | {"PKTIDX": i * packets + more.get("PKTIDX", 0)} | ({"NEWS": "x"} if i == 5 else {})
         header = b"".join(card(name, value) for name, value in header.items()) + b"END".ljust(80)
         header += b" " * (-len(header) % 512 if direct else 0)
-        data += header + pack(block, bits, "big")
+        data += header + pack(block, bits, "little" if bits == 2 else "big")
     return data
 
 

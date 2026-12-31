@@ -98,6 +98,16 @@ def test_packets_of_guppi_with_more_bits(tmp_path):
     assert new.gaps() == [] and new.start == pytest.approx(file.start) and "NPKT" not in new.header
 
 
+def test_the_first_number_of_two_bits_is_in_the_lowest_ones(tmp_path):
+    """Only then the satellites of GPS and Inmarsat are at their frequencies in the files of Breakthrough Listen."""
+    codes = np.arange(4, dtype="u1").reshape(1, 2, 1, 2).repeat(256, 0)
+    data = guppi(codes, 2, 256)
+    assert data.endswith(b"\xe4" * 256)
+    same(torchpulsar.open(data)[:], codes)
+    torchpulsar.write(tmp_path / "a.raw", codes, bits=2, step=1e-6, start=59000.0)
+    assert (tmp_path / "a.raw").read_bytes().endswith(b"\xe4" * 256)
+
+
 def test_blocks_of_guppi_without_numbers():
     array = numbers((4 * 256, 1, 16, 2), 8, signed=True)
     data = guppi(array, 8, 256)

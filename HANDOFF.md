@@ -32,8 +32,12 @@ and writes, what it promises, and how to build and test it.
   new, and has no version for JAX. Where its functions should live is not decided.
 - PSRFITS with 2 bits has the numbers 0 to 3, as in PRESTO. dspsr and sigpyproc take them for fixed levels.
 - The 2-bit voltages of Breakthrough Listen were packed after they were recorded, and PKTSIZE and PKTIDX still are those
-  of the 8 bits before. baseband and blimpy get a wrong start time or wrong gaps there, and blimpy also wrong
-  numbers for the first polarization.
+  of the 8 bits before. baseband and blimpy get a wrong start time or wrong gaps there.
+- In these files, the first number of a byte is in its lowest bits. blimpy begins with the highest ones, which swaps the
+  polarizations and mirrors each channel. The sky says so: a recording from 2016 at 1500 to 1690 MHz only has the lines
+  of the satellites where a later spectrum of Breakthrough Listen has them if the lowest bits come first (a correlation
+  of 0.40, and 0.12 at best for the other order). In that recording the band also goes down although OBSBW is positive,
+  and OBSFREQ lacks half a channel. `frequencies` follows the header, and not the sky.
 - Older PSRFITS files from Parkes have OBS_MODE `SRCH`, a column of type X, NCH_FILE and TSAMP in place of NCHAN and
   TBIN, or a ZERO_OFF with the other sign. All of these are read, and `tests/test_recordings.py` has them.
 - Folded PSRFITS files written `like` another keep all of its tables, and its HISTORY gets a row for the new shape:

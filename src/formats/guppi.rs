@@ -223,7 +223,8 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         last: Last::Parts,
         bits,
         dtype,
-        is_big: bits < 8,
+        // The numbers with 2 bits begin with the lowest ones.
+        is_big: bits == 4,
         blocks,
         strides,
         overlap: shape.overlap,

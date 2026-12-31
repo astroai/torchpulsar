@@ -230,7 +230,11 @@ impl New {
             out.extend_from_slice(numbers);
         }
         if self.bits < 8 {
-            let is_big = !matches!(self.format, Format::Sigproc | Format::Vdif);
+            let is_big = match self.format {
+                Format::Sigproc | Format::Vdif => false,
+                Format::Guppi => self.bits == 4,
+                _ => true,
+            };
             return pack(numbers, self.bits, self.dtype == DType::Int8, is_big, out);
         }
         swap(&mut out[first..], swapped);
