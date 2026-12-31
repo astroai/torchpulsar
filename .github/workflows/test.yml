@@ -23,11 +23,6 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v5
-      # Cargo gets bolide's crates from their repository, which is private. The token stays in a file
-      # of this job's machine.
-      - run: git config --global url."https://x-access-token:${TOKEN}@github.com/astroai/bolide".insteadOf https://github.com/astroai/bolide
-        env:
-          TOKEN: ${{ secrets.BOLIDE_TOKEN || github.token }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"

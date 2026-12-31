@@ -1,10 +1,11 @@
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from types import EllipsisType
-from typing import Any, Literal, SupportsIndex
+from typing import Any, Literal, Self, SupportsIndex
 
 Library = Literal["torch", "jax", "numpy"] | None
 Pick = SupportsIndex | slice | EllipsisType | Sequence[int] | Sequence[bool] | Any
 Index = Pick | tuple[Pick, ...]
+Header = Mapping[str, bool | int | float | str]
 
 class Array:
     """Numbers that belong to no library. PyTorch, JAX and NumPy can take them over without a copy."""
@@ -21,10 +22,11 @@ class Array:
     def __dlpack_device__(self) -> tuple[int, int]: ...
 
 class File:
-    """A filterbank file of SIGPROC, or one of PSRFITS. `file[0:4096]` reads these samples.
+    """A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]`
+    reads these samples.
 
-    Its axes are samples, polarizations and channels. For folded data they are subintegrations, polarizations, channels
-    and bins of the pulse.
+    Its axes are samples, polarizations and channels. Folded data have subintegrations instead of samples, and the bins
+    of the pulse as a last axis. For voltages with two parts, the last axis has the real and the imaginary one.
     """
 
     @property
@@ -38,6 +40,8 @@ class File:
     @property
     def ndim(self) -> int: ...
     @property
+    def format(self) -> Literal["sigproc", "psrfits", "guppi", "dada", "vdif", "hdf5"]: ...
+    @property
     def dtype(self) -> str:
         """The type of the numbers in memory without `scaled`."""
     @property
@@ -49,13 +53,78 @@ class File:
     @property
     def frequencies(self) -> list[float]:
         """The middles of the channels in MHz, in the order of the file."""
+    def channels(self, low: float, high: float) -> slice:
+        """The channels whose middles are from `low` to `high` MHz, for an index. Unlike `frequencies`, this is quick for
+        files with millions of channels.
+        """
+    @property
+    def start(self) -> tuple[int, float] | None:
+        """When the first sample began: a day, as a modified Julian date, and the seconds since it began."""
+    def gaps(self) -> list[tuple[int, int]]:
+        """The samples that were lost, as pairs of a first one and the one behind the last."""
     def read(self, index: Index | None = None, *, scaled: bool = False, weighted: bool = False) -> Any:
-        """Read a window. With `scaled` it has floats, after the scales and offsets of PSRFITS."""
+        """Read a window. With `scaled` it has floats, after the scales and offsets of PSRFITS or the levels of voltages,
+        which are complex if they have two parts. With `weighted`, all are also multiplied by DAT_WTS.
+        """
     def crops(self, starts: Any, size: Sequence[int], *, scaled: bool = False, weighted: bool = False) -> Any:
         """Many windows of the same size as one tensor with a new first axis. `starts` has a row for each."""
+    def blocks(
+        self,
+        size: int,
+        *,
+        overlap: int = 0,
+        start: int = 0,
+        stop: int | None = None,
+        scaled: bool = False,
+        weighted: bool = False,
+    ) -> Iterator[tuple[int, Any]]:
+        """All samples, `size` at a time: pairs of a first sample and a tensor. Each has the last `overlap` samples of
+        the one before it again.
+        """
     def column(self, name: str) -> Any:
         """A column of the table SUBINT of PSRFITS, such as "DAT_WTS", with a row for each of its rows."""
     def __getitem__(self, key: Index) -> Any: ...
     def __len__(self) -> int: ...
 
-def open(source: Any, library: Library = "torch", device: Any = None) -> File: ...
+class Writer:
+    """Writes a recording, some samples after the other. The file has its name only after `close`, or at the end of a
+    `with` block without an error. Otherwise, there is no file.
+    """
+
+    def write(self, data: Any, *, scale: Any = None, offset: Any = None, weights: Any = None) -> None:
+        """Write more samples, with the axes that `File` has. `scale` and `offset` have a number for each channel of
+        each polarization, and `weights` one for each channel. Only PSRFITS has them.
+        """
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(self, *error: object) -> None: ...
+
+class Shifts:
+    """The sums of shifted channels, for `torchpulsar.ops`."""
+
+    def __init__(self, delays: Any, together: int = 256) -> None: ...
+    @property
+    def parts(self) -> list[tuple[int, list[Any]]]: ...
+    def add(self, numbers: Any, length: int, *, spread: bool = False) -> Any: ...
+
+def open(source: Any, library: Library = "torch", device: Any = None, gaps: bool = False) -> File:
+    """Open a path, an address, a file that is open in Python, bytes, or a list of them as one recording."""
+
+def keep_unpacked(bytes: int) -> None:
+    """Keep no more than so many bytes of unpacked chunks of HDF5, for all files together. It is 256 MB otherwise."""
+
+def create(
+    path: Any,
+    *,
+    like: File | None = None,
+    step: float | None = None,
+    frequencies: Sequence[float] | None = None,
+    start: tuple[int, float] | float | None = None,
+    bits: int | None = None,
+    header: Header | None = None,
+    subint_header: Header | None = None,
+    block: int | None = None,
+    format: str | None = None,
+    overwrite: bool = False,
+) -> Writer:
+    """Begin a new recording, whose samples come later with `Writer.write`."""
