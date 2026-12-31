@@ -66,7 +66,7 @@ ops.downsample(x, 16), ops.quantize(x, 8)
 
 The method "nearest" takes whole samples and whole bins, as other programs do, so it has no gradient for the dispersion
 measure or the phase. "linear" and "fourier" have one. `DMTransform` shares the sums that many dispersion measures have
-in common, and still adds up the same numbers as "nearest". JAX has no such functions here yet.
+in common, and still adds up the same numbers as "nearest". There are no such functions for JAX.
 
 ## Write
 

@@ -28,6 +28,8 @@ and writes, what it promises, and how to build and test it.
 
 ## Decisions that are not obvious
 
+- bolide and the libraries on it are for reading and writing, with as little maths as possible. So `ops` gets nothing
+  new, and has no version for JAX. Where its functions should live is not decided.
 - PSRFITS with 2 bits has the numbers 0 to 3, as in PRESTO. dspsr and sigpyproc take them for fixed levels.
 - The 2-bit voltages of Breakthrough Listen were packed after they were recorded, and PKTSIZE and PKTIDX still are those
   of the 8 bits before. baseband and blimpy get a wrong start time or wrong gaps there, and blimpy also wrong
@@ -64,11 +66,12 @@ and writes, what it promises, and how to build and test it.
 1. Nobody has run `ops` on a GPU of NVIDIA. Where there is a GPU, seven tests use it by themselves, for dedispersion,
    `DMTransform` and folding, and they pass on that of GitHub's Mac. The other functions run on the CPU only there.
 2. It does not read folded files of SIGPROC, `.pfd` of PRESTO, the TIMER files of PSRCHIVE (`.ar` from before PSRFITS),
-   the `.hdr` and `.dat` of the Parkes multibeam surveys, or GSB. It does not write Mark 4 or Mark 5B. `ops` has no
-   version for JAX.
+   the `.hdr` and `.dat` of the Parkes multibeam surveys, or GSB. It does not write Mark 4 or Mark 5B.
 3. Frequencies are those of the first row of PSRFITS.
 4. The tests build it on each system. The wheels of `module/wheels.sh` for the Mac, ARM and Windows have not run
    anywhere.
 5. Nobody has read to a GPU with JAX. A second device of the CPU stands for one in the tests.
 6. The module has torchhdf5 with all of its codecs, so it went from 1.6 to 5.4 MB, and building it needs a compiler for
    C. torchhdf5 is only for processors with the lowest byte first.
+7. bolide has a newer commit, `952abc6b`, which should make single columns and channels quicker. Its tests passed with
+   the `main` of here, without a change of the code. Move there once torchhdf5 names it as well.
