@@ -347,7 +347,7 @@ pub fn create(
             "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\", \"vdif\", \"presto\" or \"hdf5\", if the name does not say so",
         );
     };
-    if matches!(format, Format::Mark5b | Format::Mark4) {
+    if matches!(format, Format::Mark5b | Format::Mark4 | Format::Prepfold) {
         return Err(Error::Unsupported(format!("nothing here writes {}", format.name())).into());
     }
     let recording = like.as_ref().map(|file| &file.get().recording);
@@ -399,11 +399,17 @@ pub fn create(
     for (header, more) in headers.iter_mut().zip([header, subint_header]) {
         add(header, more.as_ref())?;
     }
-    let (mut tables, mut usual_period) = (None, None);
-    if let Some(recording) = recording.filter(|_| is_folded && format == Format::Psrfits) {
-        tables = Some(away(py, || recording.tables())?);
-        let (step, bins) = (recording.layout.headers[1].float("TBIN"), recording.layout.shape[3]);
-        usual_period = step.filter(|step| *step > 0.0).map(|step| (step * bins as f64, bins));
+    let (mut tables, mut usual_period, mut period) = (None, None, period);
+    if let (Some(recording), true) = (recording, is_folded && format == Format::Psrfits) {
+        let (layout, bins) = (&recording.layout, recording.layout.shape[3]);
+        if layout.format == Format::Psrfits {
+            tables = Some(away(py, || recording.tables())?);
+            let step = layout.headers[1].float("TBIN").filter(|step| *step > 0.0);
+            usual_period = step.map(|step| (step * bins as f64, bins));
+        } else {
+            // A file of PRESTO has the turns in a second.
+            period = period.or(layout.headers[0].float("fold_p1").filter(|turns| *turns > 0.0).map(f64::recip));
+        }
     }
     let like = like.map(|like| (like.dtype, like.bits));
     let wanted = Wanted {

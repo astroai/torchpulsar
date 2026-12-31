@@ -1,5 +1,5 @@
 """Reads and writes pulsar and radio burst data as tensors: filterbank files of SIGPROC, PSRFITS and Breakthrough Listen's
-HDF5, folded pulses, time series of PRESTO, and the voltages of GUPPI, DADA, VDIF, Mark 5B and Mark 4.
+HDF5, folded pulses, also those of PRESTO, its time series, and the voltages of GUPPI, DADA, VDIF, Mark 5B and Mark 4.
 
 >>> import torchpulsar
 >>> file = torchpulsar.open("search.fil")

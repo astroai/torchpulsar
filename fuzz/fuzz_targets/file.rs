@@ -20,7 +20,7 @@ const MOST: usize = 1 << 20;
 
 fn look(open: &Open, seed: u64) -> Result<()> {
     let shape = open.layout.shape;
-    for name in ["DAT_WTS", "OFFS_SUB", "DATA"] {
+    for name in ["DAT_WTS", "OFFS_SUB", "DATA", "redchi"] {
         let _ = column(open, name);
     }
     let samples = shape[0].min(200);

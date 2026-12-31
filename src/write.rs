@@ -187,7 +187,9 @@ impl New {
             // Each of their blocks has one of its own.
             Format::Guppi | Format::Vdif => Ok(vec![]),
             Format::Dada => dada::header_for(self, samples),
-            Format::Mark5b | Format::Mark4 => unsupported(format!("nothing here writes {}", self.format.name())),
+            Format::Mark5b | Format::Mark4 | Format::Prepfold => {
+                unsupported(format!("nothing here writes {}", self.format.name()))
+            }
             // It is in a file of its own.
             Format::Presto => Ok(vec![]),
             Format::Hdf5 => unreachable!("torchhdf5 writes these"),
@@ -202,10 +204,10 @@ impl New {
         let [polarizations, channels, parts] = [self.polarizations, self.channels, self.parts];
         // So many numbers are between two neighbours on each axis in the file, if that is not as in tensors.
         let strides = match self.format {
-            Format::Sigproc | Format::Psrfits | Format::Mark5b | Format::Mark4 | Format::Hdf5 | Format::Presto => None,
             Format::Dada => Some([self.sample(), parts, polarizations * parts]),
             Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
             Format::Vdif => Some([channels * parts, channels * parts * samples, parts]),
+            _ => None,
         };
         let first = out.len();
         let mut turned = vec![];

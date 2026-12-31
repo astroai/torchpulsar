@@ -756,7 +756,7 @@ fn scale(out: &mut [u8], factors: &Factors, zero: f32, first: u64, channels: Spa
     }
 }
 
-/// Every number of these types is one of the floats too.
+/// Every number of these types is one of the floats too, but for those with 64 bits, which become the nearest one.
 fn into_floats(numbers: &[u8], dtype: DType, out: &mut [u8]) {
     fn each<const N: usize>(numbers: &[u8], out: &mut [u8], make: impl Fn([u8; N]) -> f32) {
         let both = numbers.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<4>().0);
@@ -767,11 +767,12 @@ fn into_floats(numbers: &[u8], dtype: DType, out: &mut [u8]) {
         DType::Int8 => each(numbers, out, |bytes| i8::from_ne_bytes(bytes).into()),
         DType::UInt16 => each(numbers, out, |bytes| u16::from_ne_bytes(bytes).into()),
         DType::Int16 => each(numbers, out, |bytes| i16::from_ne_bytes(bytes).into()),
+        DType::Float64 => each(numbers, out, |bytes| f64::from_ne_bytes(bytes) as f32),
         _ => out.copy_from_slice(numbers),
     }
 }
 
-/// A whole column of the table SUBINT, with a row for each of its rows.
+/// A whole column of the table SUBINT, or of another one in its place, with a row for each of its rows.
 pub fn column(open: &Open, name: &str) -> Result<Array> {
     let layout = &*open.layout;
     let missing = || Error::Argument(format!("this file has no table with a column {name:?}"));
@@ -782,8 +783,17 @@ pub fn column(open: &Open, name: &str) -> Result<Array> {
     };
     let count = |len: u64| usize::try_from(len).map_err(|_| Error::Memory("this is too large".into()));
     let mut array = Array::new(dtype, &[count(table.rows)?, count(column.count)?])?;
-    let len = count(column.count)? * dtype.size();
-    if len > 0 {
+    let size = dtype.size();
+    let len = count(column.count)? * size;
+    if let (Some(apart), true) = (column.apart, len > 0) {
+        // Such rows are short, and all of their numbers are read.
+        let from = table.at..table.at + table.rows * table.row;
+        let bytes = open.origin.read_range(from).map_err(|error| open.at(error))?;
+        for (out, row) in array.bytes_mut().chunks_exact_mut(len).zip(bytes.chunks_exact(count(table.row)?)) {
+            let numbers = row[column.at as usize..].chunks(apart as usize);
+            out.chunks_exact_mut(size).zip(numbers).for_each(|(out, number)| out.copy_from_slice(&number[..size]));
+        }
+    } else if len > 0 {
         let out = array.bytes_mut();
         let at = |row: u64| table.at + row * table.row + column.at;
         // A server can take a while for each, so all are asked for at once.
@@ -791,9 +801,9 @@ pub fn column(open: &Open, name: &str) -> Result<Array> {
         let rows = (0..table.rows).zip(out.chunks_exact_mut(len)).collect();
         each_part(rows, len, pool::available(), ask, |(row, out)| open.origin.read_at(out, at(row)))
             .map_err(|error| open.at(error))?;
-        if cfg!(target_endian = "little") {
-            swap(out, (dtype.size() > 1).then_some(dtype.size()));
-        }
+    }
+    if layout.is_big != cfg!(target_endian = "big") {
+        swap(array.bytes_mut(), (size > 1).then_some(size));
     }
     Ok(array)
 }

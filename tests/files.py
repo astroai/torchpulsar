@@ -157,6 +157,27 @@ def card(name, value):
     return f"{name:<8}= {text:>20}".ljust(80).encode()
 
 
+def pfd(array, statistics, *, order="<", tried=(3, 5, 7), channels=32, has_place=True, **more):
+    """Folded pulses of (parts, subbands, bins) as prepfold writes them, with seven numbers for each of its profiles."""
+    parts, subbands, bins = array.shape
+    data = struct.pack(order + "12i", *tried, subbands, parts, bins, channels, 1, 2, 1, 1, 1)
+    for text in (b"a.fil", b"PSR_B0000+00", b"GBT", b"a.pfd.ps/CPS"):
+        data += struct.pack(order + "i", len(text)) + text
+    if has_place:
+        data += b"11:15:38.4000".ljust(16, b"\0") + b"-50:30:12.29".ljust(16, b"\0")
+    known = {"tepoch": 59000.25, "bepoch": 59001.5, "lofreq": 1200.0, "chan_wid": 0.5, "bestdm": 56.5, "fold_p1": 2.0}
+    known |= more
+    names = "dt startT endT tepoch bepoch avgvoverc lofreq chan_wid bestdm".split()
+    for name in names + [f"{kind}_{i}" for kind in ("topo", "bary", "fold") for i in ("pow", "p1", "p2", "p3")]:
+        # The strength is a float in a place for two of them.
+        if name.endswith("pow"):
+            data += struct.pack(order + "fi", known.get(name, 0.0), 77)
+        else:
+            data += struct.pack(order + "d", known.get(name, 0.0))
+    data += struct.pack(order + "7d", *range(7)) + np.arange(sum(tried)).astype(order + "f8").tobytes()
+    return data + array.astype(order + "f8").tobytes() + statistics.astype(order + "f8").tobytes()
+
+
 def guppi(array, bits, samples, *, overlap=0, lost=(), direct=False, by_time=False, packets=4, **more):
     """A raw file of (samples, polarizations, channels, 2), with so many samples in a block."""
     count, polarizations, channels, _ = array.shape

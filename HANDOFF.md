@@ -6,12 +6,14 @@ and writes, what it promises, and how to build and test it.
 - **What it is.** Recordings of pulsars and fast radio bursts into tensors and back, in Rust, and what a search needs
   after that in `python/torchpulsar/ops.py`. It stands on [bolide](https://github.com/astroai/bolide) at `8ca5861c`,
   and on [torchhdf5](https://github.com/astroai/torchhdf5) at `dcc4d014` for the files of Breakthrough Listen.
-- **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness has asked 199 questions about
-  public files, and then about 65 more files: no answer was wrong. It is not on PyPI.
+- **State.** Its tests pass on Linux (also ARM), macOS and Windows. io-harness has asked 199 questions about public
+  files, and then about 65 more files. One answer was wrong, the order of the bits below, and is repaired. It is not on
+  PyPI.
 - **Real files.** Parkes: the [CSIRO Data Access Portal](https://data.csiro.au) gives links for single files. The Long
-  Wavelength Array: [PRESTO and PSRFITS files](https://lda10g.alliance.unm.edu/PulsarArchive/) of the same recordings.
-  Breakthrough Listen: [Voyager 1](http://blpd0.ssl.berkeley.edu/Voyager_data/). To compare folded files, conda-forge
-  has PSRCHIVE with its Python module.
+  Wavelength Array: [PRESTO, `.pfd` and PSRFITS files](https://lda10g.alliance.unm.edu/PulsarArchive/) of the same
+  recordings. Breakthrough Listen: [Voyager 1](http://blpd0.ssl.berkeley.edu/Voyager_data/), and
+  `http://seti.berkeley.edu/opendata/api/query-files?target=HIP81348` lists the links for a star. To compare folded
+  files, conda-forge has PSRCHIVE with its Python module, which reads `.pfd` as well.
 
 ## Where things are
 
@@ -51,6 +53,9 @@ and writes, what it promises, and how to build and test it.
   EDV 0. Frames have up to 8192 bytes, and a second always has a whole number of them.
 - A time series of PRESTO is found by its name, because `.dat` has no header. A `.dat` without `.inf` beside it can be
   any other format.
+- Nothing at its beginning says that a file is a `.pfd` of PRESTO, so it has to be exactly as long as its header says.
+  Its frequencies are those of the highest channel in each subband, as in PRESTO's own programs. PSRCHIVE gives the
+  middles, and turns each profile by the time between the two (measured with two real files, to 0.004 of a bin).
 - An NPOL of 2 in a raw file is two polarizations, as in rawspec. baseband takes it for the two parts of one.
 - DADA without ORDER has its polarizations next to each other (`TFP`), as in dspsr. baseband has its channels there.
 - The last block of a raw file keeps its overlap, as in baseband. NSTOT of PSRFITS counts if it ends in the last row.
@@ -69,8 +74,9 @@ and writes, what it promises, and how to build and test it.
 
 1. Nobody has run `ops` on a GPU of NVIDIA. Where there is a GPU, seven tests use it by themselves, for dedispersion,
    `DMTransform` and folding, and they pass on that of GitHub's Mac. The other functions run on the CPU only there.
-2. It does not read folded files of SIGPROC, `.pfd` of PRESTO, the TIMER files of PSRCHIVE (`.ar` from before PSRFITS),
-   the `.hdr` and `.dat` of the Parkes multibeam surveys, or GSB. It does not write Mark 4 or Mark 5B.
+2. It does not read folded files of SIGPROC, the TIMER files of PSRCHIVE (`.ar` from before PSRFITS), the `.hdr` and
+   `.dat` of the Parkes multibeam surveys, or GSB. It does not write Mark 4, Mark 5B or `.pfd`, and it does not give the
+   lists of dispersion measures, periods and their changes that a `.pfd` has.
 3. Frequencies are those of the first row of PSRFITS.
 4. The tests build it on each system. The wheels of `module/wheels.sh` for the Mac, ARM and Windows have not run
    anywhere.

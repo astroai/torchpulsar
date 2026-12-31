@@ -102,7 +102,7 @@ impl File {
         self.lens(Numbers::Raw).len()
     }
 
-    /// "sigproc", "psrfits", "guppi", "dada", "vdif", "mark5b", "mark4", "hdf5" or "presto".
+    /// "sigproc", "psrfits", "guppi", "dada", "vdif", "mark5b", "mark4", "hdf5", "presto" or "prepfold".
     #[getter]
     fn format(&self) -> &'static str {
         self.recording.layout.format.name()
@@ -127,7 +127,8 @@ impl File {
     }
 
     /// The middles of the channels in MHz, in the order of the file, as an `array.array` of Python. PSRFITS has them in
-    /// each row, and these are of the first.
+    /// each row, and these are of the first. For a `.pfd`, they are those of the highest channel in each subband, as in
+    /// PRESTO.
     #[getter]
     fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         /// So many at a time, so that they are not in memory twice.
@@ -231,14 +232,15 @@ impl File {
         Ok(Blocks { file: slf.unbind(), next: start, stop, size, overlap, numbers: numbers_of(scaled, weighted) })
     }
 
-    /// The columns of the table SUBINT of PSRFITS that `column` can read, by their names.
+    /// The columns of the table SUBINT of PSRFITS that `column` can read, by their names. A `.pfd` has some as well.
     #[getter]
     fn columns(&self) -> Vec<&str> {
         self.recording.columns()
     }
 
     /// A column of the table SUBINT of PSRFITS, such as "DAT_WTS" or "OFFS_SUB", with a row for each of its rows. Of
-    /// several files, it has the rows of all. Many columns have 64 bits, which the GPU of a Mac does not take, and JAX
+    /// several files, it has the rows of all. For a `.pfd`, it is what PRESTO knows of the samples in each profile, such
+    /// as "numdata" or "data_var", with a number for each subband. Many columns have 64 bits, which the GPU of a Mac does not take, and JAX
     /// only with a setting: `library` and `device` are for this column alone.
     #[pyo3(signature = (name, *, library=None, device=None))]
     fn column<'py>(

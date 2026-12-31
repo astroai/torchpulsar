@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use bolide_base::{DType, Error, Result, Source};
 
-use crate::formats::{dada, guppi, mark4, mark5b, presto, psrfits, sigproc, vdif};
+use crate::formats::{dada, guppi, mark4, mark5b, prepfold, presto, psrfits, sigproc, vdif};
 use crate::frames::Frames;
 use crate::header::{Header, Moment, damaged};
 
-/// A column of the table SUBINT.
+/// A column of the table SUBINT, or of what a file of PRESTO says about its profiles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -17,6 +17,8 @@ pub struct Column {
     pub at: u64,
     /// So many numbers, or bytes of what is no number.
     pub count: u64,
+    /// So many bytes are from one number to the next, if there are others between them.
+    pub apart: Option<u64>,
     /// The letter of its type in FITS.
     pub kind: u8,
     /// Whether its numbers are to be scaled as any column of FITS can be.
@@ -42,7 +44,7 @@ impl Column {
     }
 }
 
-/// The table SUBINT of PSRFITS.
+/// The table SUBINT of PSRFITS, or one that a file of PRESTO has in its place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     /// Its first byte.
@@ -231,6 +233,7 @@ pub enum Format {
     Mark4,
     Hdf5,
     Presto,
+    Prepfold,
 }
 
 impl Format {
@@ -245,6 +248,7 @@ impl Format {
             Format::Mark4 => "mark4",
             Format::Hdf5 => "hdf5",
             Format::Presto => "presto",
+            Format::Prepfold => "prepfold",
         }
     }
 
@@ -260,6 +264,7 @@ impl Format {
             "mark4" | "m4" => Format::Mark4,
             "hdf5" | "h5" => Format::Hdf5,
             "presto" | "dat" => Format::Presto,
+            "prepfold" | "pfd" => Format::Prepfold,
             _ => return None,
         })
     }
@@ -340,6 +345,8 @@ impl Layout {
             dada::layout(file)
         } else if guppi::is_one(head) {
             guppi::layout(file)
+        } else if let Some(layout) = prepfold::find(file, head)? {
+            Ok(layout)
         } else if vdif::is_one(file, head)? {
             vdif::layout(file, hints)
         } else if let Some(at) = mark5b::find(file)? {
@@ -348,8 +355,8 @@ impl Layout {
             mark4::layout(file, at, tracks, hints)
         } else {
             return Err(Error::File(
-                "this is no file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF, Mark 5B, Mark 4 or HDF5 that anybody could \
-                 know by its first bytes. A time series of PRESTO has its .inf beside its .dat"
+                "this is no file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF, Mark 5B, Mark 4, HDF5 or PRESTO that anybody \
+                 could know by its first bytes. A .pfd has to be complete, and a .dat has its .inf beside it"
                     .into(),
             ));
         }?;

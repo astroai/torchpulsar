@@ -8,6 +8,7 @@ in Rust, and `import torchpulsar` needs no other package.
 | SIGPROC (`.fil`, `.tim`) | 1, 2, 4, 8, 16 and 32 bits | the same |
 | PSRFITS (`.fits`, `.sf`, `.rf`, `.ar`) | search data and folded pulses, with scales, offsets and weights | the same |
 | PRESTO time series (`.dat` with `.inf`) | 32 bits | the same |
+| PRESTO folded pulses (`.pfd`) | 64 bits, and what it knows of the samples in each profile | |
 | GUPPI raw voltages (`.raw`) | 2, 4, 8 and 16 bits, with lost and overlapping blocks | the same, without overlap |
 | HDF5 filterbanks of Breakthrough Listen (`.h5`) | 8 to 64 bits, in any packing that torchhdf5 knows | 8, 16 and 32 bits, packed with bitshuffle and LZ4 |
 | DADA voltages (`.dada`) | 8, 16 and 32 bits, also the heaps of MeerKAT | 8, 16 and 32 bits |
@@ -100,6 +101,10 @@ The second one keeps the ephemeris, the predicted phases and all other tables of
 `step` is the length of a subintegration. PSRCHIVE takes OFFS_SUB as the time of phase 0 if a file has no predicted
 phases, so give it in `columns` if you want to have arrival times from there.
 
+A `.pfd` of PRESTO becomes PSRFITS in the same way, with the period from there: `write("a.ar", file.read(scaled=True),
+like=file, step=55.6, subint_header={"DM": file.header["bestdm"]})`. Its frequencies are those of the highest channel in
+each subband, because its pulses are where that one has them.
+
 ## Scales
 
 PSRFITS has a scale, an offset and a weight for each channel in each of its rows. `scaled=True` gives `(number -
@@ -141,7 +146,8 @@ Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a 
   the same numbers in its two formats, and as in blimpy.
 - The tests write files of all types, and compare random windows. sigpyproc, astropy, baseband and blimpy read what
   torchpulsar writes. PSRCHIVE finds no difference between folded files and their copies, and arrival times of a
-  simulated pulsar that are right to about a microsecond, which is what it says itself.
+  simulated pulsar that are right to about a microsecond, which is what it says itself. It finds the pulse of a `.pfd`
+  at the same phase in PSRFITS that torchpulsar made of it.
 - A damaged file gives an error, or the numbers that are in it. A recording that was cut off has the samples that are
   whole, whatever its header says. One that still goes on can be read up to the length it had when it was opened.
 - One call reads one version of the file, also while another program writes to it. On macOS and Windows, that is only
@@ -149,11 +155,11 @@ Files in memory, on 4 threads of a 2.1 GHz Xeon, in milliseconds. The best of a 
 
 ## What it does not do
 
-It does not read folded files of SIGPROC, the profiles of PRESTO (`.pfd`), or the TIMER files that PSRCHIVE had before
-PSRFITS, and it does not write Mark 4 or Mark 5B. Like blimpy, it does not look at the dataset `mask` in files of
-Breakthrough Listen, and [torchhdf5](https://github.com/astroai/torchhdf5) reads that one. Frequencies are those of the
-first row of PSRFITS. The tests run dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has
-run `ops` on one of NVIDIA yet. For the devices of JAX, a second device of the CPU stood in for a GPU.
+It does not read folded files of SIGPROC, or the TIMER files that PSRCHIVE had before PSRFITS, and it does not write
+Mark 4, Mark 5B or `.pfd`. Like blimpy, it does not look at the dataset `mask` in files of Breakthrough Listen, and
+[torchhdf5](https://github.com/astroai/torchhdf5) reads that one. Frequencies are those of the first row of PSRFITS. The
+tests run dedispersion, `DMTransform` and folding on the GPU of a Mac as well, but nobody has run `ops` on one of NVIDIA
+yet. For the devices of JAX, a second device of the CPU stood in for a GPU.
 
 ## Install and develop
 

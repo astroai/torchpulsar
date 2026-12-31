@@ -43,7 +43,7 @@ class File:
     @property
     def format(
         self,
-    ) -> Literal["sigproc", "psrfits", "presto", "guppi", "dada", "vdif", "mark5b", "mark4", "hdf5"]: ...
+    ) -> Literal["sigproc", "psrfits", "presto", "prepfold", "guppi", "dada", "vdif", "mark5b", "mark4", "hdf5"]: ...
     @property
     def dtype(self) -> str:
         """The type of the numbers in memory without `scaled`."""
@@ -56,7 +56,7 @@ class File:
     @property
     def frequencies(self) -> array[float]:
         """The middles of the channels in MHz, in the order of the file. PSRFITS has them in each row, and these are of
-        the first.
+        the first. For a `.pfd`, they are those of the highest channel in each subband, as in PRESTO.
         """
     def channels(self, low: float, high: float) -> slice:
         """The channels whose middles are from `low` to `high` MHz, for an index. Unlike `frequencies`, this is quick for
@@ -88,10 +88,12 @@ class File:
         """
     @property
     def columns(self) -> list[str]:
-        """The columns of the table SUBINT of PSRFITS that `column` can read, by their names."""
+        """The columns of the table SUBINT of PSRFITS that `column` can read, by their names. A `.pfd` has some as well."""
     def column(self, name: str, *, library: Library = None, device: Any = None) -> Any:
-        """A column of the table SUBINT of PSRFITS, such as "DAT_WTS", with a row for each of its rows. Many have 64 bits,
-        which the GPU of a Mac does not take, and JAX only with a setting: `library` and `device` are for this one alone.
+        """A column of the table SUBINT of PSRFITS, such as "DAT_WTS", with a row for each of its rows. For a `.pfd`, it is
+        what PRESTO knows of the samples in each profile, such as "numdata", with a number for each subband. Many have 64
+        bits, which the GPU of a Mac does not take, and JAX only with a setting: `library` and `device` are for this one
+        alone.
         """
     def __getitem__(self, key: Index) -> Any: ...
     def __len__(self) -> int: ...

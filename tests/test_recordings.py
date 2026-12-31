@@ -7,7 +7,7 @@ import torch
 from astropy.io import fits
 
 import torchpulsar
-from files import INF, filterbank, numbers, psrfits, same, windows
+from files import INF, filterbank, numbers, pfd, psrfits, same, windows
 
 KINDS = [(1, False), (2, False), (4, False), (8, False), (8, True), (16, False), (16, True), (32, False)]
 
@@ -112,8 +112,45 @@ def test_time_series_of_presto(tmp_path):
     with pytest.raises(FileNotFoundError):
         torchpulsar.open(tmp_path / "a.inf")
     (tmp_path / "a.dat").write_bytes(array.tobytes())
-    with pytest.raises(OSError, match=".inf beside its .dat"):
+    with pytest.raises(OSError, match="its .inf beside it"):
         torchpulsar.open(tmp_path / "a.dat")
+
+
+@pytest.mark.parametrize("order", ["<", ">"])
+@pytest.mark.parametrize("has_place", [True, False])
+def test_folded_pulses_of_presto(tmp_path, order, has_place):
+    random = np.random.default_rng(1)
+    array, statistics = random.normal(1e6, 1e3, (5, 8, 64)), random.normal(size=(5, 8, 7))
+    data = pfd(array, statistics, order=order, has_place=has_place, topo_pow=2.5)
+    (tmp_path / "a.pfd").write_bytes(data)
+    file = torchpulsar.open(tmp_path / "a.pfd")
+    for index in windows(file, array[:, None]):
+        same(file.read(index, scaled=True), array[:, None][index].astype("f4"))
+    assert (file.format, file.dtype, file.bits, file.step) == ("prepfold", "float64", 64, None)
+    assert file.start == (59000, 21600.0) and file.header["topo_pow"] == 2.5
+    # Four channels are a subband, and its pulses are where the highest of them has them.
+    assert file.frequencies == pytest.approx(1201.5 + 2 * np.arange(8))
+    assert file.header["candnm"] == "PSR_B0000+00" and file.header["bestdm"] == 56.5 and file.header["orb_wd"] == 6
+    assert file.header.get("decstr") == ("-50:30:12.29" if has_place else None)
+    names = ["numdata", "data_avg", "data_var", "numprof", "prof_avg", "prof_var", "redchi"]
+    assert file.columns == names
+    for i, name in enumerate(names):
+        same(file.column(name), statistics[..., i])
+    # Data of X-rays have no channels, and their dates are often those of the middle of the solar system.
+    other = torchpulsar.open(pfd(array, statistics, order=order, lofreq=0.0, tepoch=0.0))
+    assert len(other.frequencies) == 0 and other.start == (59001, 43200.0)
+    # Nothing but its length says that it is one.
+    for wrong in (data[:-1], data + b"\0"):
+        with pytest.raises(OSError, match="complete"):
+            torchpulsar.open(wrong)
+    with pytest.raises(NotImplementedError, match="writes prepfold"):
+        torchpulsar.write(tmp_path / "b.pfd", file[:], like=file)
+    # PSRFITS can have them, with the period from there.
+    torchpulsar.write(tmp_path / "a.ar", file.read(scaled=True), like=file, step=30.0)
+    new = torchpulsar.open(tmp_path / "a.ar")
+    same(new[:], array[:, None].astype("f4"))
+    assert new.start == file.start and new.frequencies == file.frequencies
+    assert new.subint_header["TBIN"] == pytest.approx(0.5 / 64)
 
 
 def test_a_long_recording(tmp_path):

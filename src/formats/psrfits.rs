@@ -75,7 +75,7 @@ fn columns_of(header: &Header) -> Result<Vec<Column>> {
         };
         let name = header.text(&format!("TTYPE{i}")).unwrap_or_default();
         let is_scaled = !(is(format!("TSCAL{i}"), 1.0) && is(format!("TZERO{i}"), 0.0));
-        columns.push(Column { name: name.to_ascii_uppercase(), at, count, kind, is_scaled });
+        columns.push(Column { name: name.to_ascii_uppercase(), at, count, apart: None, kind, is_scaled });
         let Some(end) = size.and_then(|size| at.checked_add(size)) else {
             return damaged("the rows of its table are too long");
         };
