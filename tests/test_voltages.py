@@ -1,9 +1,9 @@
 import baseband.data as samples
 import numpy as np
 import pytest
-from files import dada, guppi, numbers, pack, same, vdif, windows
 
 import torchpulsar
+from files import dada, guppi, numbers, pack, same, vdif, windows
 
 TWO_BITS = np.array([3.335875, 1, -1, -3.335875], "f4")
 LEVELS = {

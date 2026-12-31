@@ -2,9 +2,9 @@ import pickle
 
 import numpy as np
 import pytest
-from files import dada, filterbank, guppi, numbers, psrfits, same, vdif, windows
 
 import torchpulsar
+from files import dada, filterbank, guppi, numbers, psrfits, same, vdif, windows
 
 STEP = 1e-3
 

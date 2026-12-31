@@ -5,10 +5,9 @@ import numpy as np
 import pytest
 import torch
 from astropy.io import fits
-from files import filterbank, numbers, psrfits, same, windows
 
 import torchpulsar
-
+from files import filterbank, numbers, psrfits, same, windows
 
 KINDS = [(1, False), (2, False), (4, False), (8, False), (8, True), (16, False), (16, True), (32, False)]
 

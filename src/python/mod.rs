@@ -1,6 +1,7 @@
 //! The classes for Python.
 
 mod select;
+mod shifts;
 
 use bolide_base::Array;
 use bolide_base::file::Bytes;
@@ -324,5 +325,6 @@ fn open(source: &Bound<'_, PyAny>, library: Library, device: Option<Bound<'_, Py
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     module.add_class::<File>()?;
+    module.add_class::<shifts::Shifts>()?;
     module.add_function(wrap_pyfunction!(open, module)?)
 }
