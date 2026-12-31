@@ -2,6 +2,7 @@
 
 mod select;
 mod shifts;
+mod write;
 
 use bolide_base::Array;
 use bolide_base::file::Bytes;
@@ -122,6 +123,12 @@ impl File {
     #[getter]
     fn ndim(&self) -> usize {
         self.lens(Numbers::Raw).len()
+    }
+
+    /// "sigproc", "psrfits", "guppi", "dada" or "vdif".
+    #[getter]
+    fn format(&self) -> &'static str {
+        self.recording.layout.format.name()
     }
 
     /// The type of the numbers in memory without `scaled`.
@@ -326,5 +333,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     module.add_class::<File>()?;
     module.add_class::<shifts::Shifts>()?;
+    module.add_class::<write::Writer>()?;
+    module.add_function(wrap_pyfunction!(write::create, module)?)?;
     module.add_function(wrap_pyfunction!(open, module)?)
 }

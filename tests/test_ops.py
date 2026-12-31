@@ -265,6 +265,9 @@ def test_quantize(bits):
     assert bits == 8 or (codes.max() == 2**bits - 1 and codes.min() == 0)
     assert scale.shape == offset.shape == (2, 5)
     loss = (codes * scale + offset - x).std().item() / 7
+    others, scales, offsets = ops.quantize(x, bits, signed=True)
+    assert others.dtype == torch.int8 and (others.int() + 2 ** (bits - 1) == codes).all()
+    assert torch.allclose(others * scales + offsets, codes * scale + offset, atol=1e-3)
     # The best that equal steps can do for noise.
     assert loss < {1: 0.61, 2: 0.35, 4: 0.11, 8: 0.015}[bits]
 

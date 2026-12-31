@@ -98,9 +98,43 @@ pub enum Last {
     Parts,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Sigproc,
+    Psrfits,
+    Guppi,
+    Dada,
+    Vdif,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Sigproc => "sigproc",
+            Format::Psrfits => "psrfits",
+            Format::Guppi => "guppi",
+            Format::Dada => "dada",
+            Format::Vdif => "vdif",
+        }
+    }
+
+    /// By its own name, or one of the endings that its files have.
+    pub fn of(name: &str) -> Option<Format> {
+        Some(match &*name.to_ascii_lowercase() {
+            "sigproc" | "fil" | "tim" => Format::Sigproc,
+            "psrfits" | "fits" | "sf" => Format::Psrfits,
+            "guppi" | "raw" => Format::Guppi,
+            "dada" => Format::Dada,
+            "vdif" => Format::Vdif,
+            _ => return None,
+        })
+    }
+}
+
 /// A file has blocks of samples, each of which has all polarizations, channels, and bins or parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    pub format: Format,
     /// For PSRFITS those of the file and of SUBINT, and otherwise a single one.
     pub headers: Vec<Header>,
     /// Samples or subintegrations, polarizations, channels, and bins or parts.

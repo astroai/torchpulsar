@@ -3,8 +3,9 @@
 
 use bolide_base::{DType, Result, Source};
 
-use crate::header::{Header, Moment, card, damaged, unsupported, up_to};
-use crate::layout::{Blocks, Last, Layout, Levels, Place, band};
+use crate::header::{Header, Moment, Value, card, card_of, damaged, joined, unsupported, up_to};
+use crate::layout::{Blocks, Format, Last, Layout, Levels, Place, band};
+use crate::write::New;
 
 const CARD: usize = 80;
 /// About as long as a header is, and the longest one.
@@ -201,6 +202,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         frequencies = frequencies.repeat(antennas);
     }
     Ok(Layout {
+        format: Format::Guppi,
         step,
         start,
         frequencies,
@@ -216,4 +218,46 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         table: None,
         levels,
     })
+}
+
+/// The header in front of a new block.
+pub fn header_for(new: &New, block: u64) -> Result<Vec<u8>> {
+    const OWN: [&str; 17] = [
+        "BLOCSIZE", "NBITS", "NPOL", "OBSNCHAN", "OBSFREQ", "OBSBW", "CHAN_BW", "TBIN", "OVERLAP", "PKTIDX", "PKTSIZE",
+        "PIPERBLK", "DIRECTIO", "PKTFMT", "CHANMAJ", "STT_IMJD", "STT_SMJD",
+    ];
+    let int = |number: u64| Value::Int(number as i64);
+    let mut own = vec![
+        ("BACKEND", Value::Text("GUPPI".into())),
+        ("BLOCSIZE", int(new.bytes(new.block))),
+        // Two polarizations with two parts each are four here.
+        ("NPOL", int(if new.polarizations == 2 { 4 } else { new.polarizations })),
+        ("NBITS", int(new.bits)),
+        ("OBSNCHAN", int(new.channels)),
+        ("TBIN", Value::Float(new.step)),
+        ("OVERLAP", int(0)),
+        // As if each block came in a single packet.
+        ("PKTSIZE", int(new.bytes(new.block))),
+        ("PKTIDX", int(block)),
+        ("PKTFMT", Value::Text("1SFA".into())),
+        ("DIRECTIO", int(0)),
+    ];
+    if let Some((middle, width)) = new.middle()? {
+        let channel = Value::Float(width / new.channels as f64);
+        own.extend([("OBSFREQ", Value::Float(middle)), ("OBSBW", Value::Float(width)), ("CHAN_BW", channel)]);
+    }
+    if let Some(start) = new.start {
+        own.extend([
+            ("STT_IMJD", Value::Int(start.day)),
+            ("STT_SMJD", Value::Int(start.seconds as i64)),
+            ("STT_OFFS", Value::Float(start.seconds.fract())),
+        ]);
+    }
+    let is_own = |name: &str| OWN.contains(&name) || name == "STT_OFFS";
+    let mut header = vec![];
+    for (name, value) in joined(own, &new.headers[0], is_own) {
+        header.extend(card_of(&name, &value)?);
+    }
+    header.extend(b"END".iter().chain(&[b' '; CARD - 3]));
+    Ok(header)
 }

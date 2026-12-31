@@ -1,11 +1,12 @@
 //! The tables of PSRFITS, with a search or with folded pulses.
 
-use bolide_base::{DType, Result, Source};
+use bolide_base::{DType, Error, Result, Source};
 
-use crate::header::{Header, Moment, card, damaged, unsupported};
-use crate::layout::{Blocks, Column, Last, Layout, Levels, Scales, Table};
+use crate::header::{Header, Moment, Value, calendar, card, card_of, damaged, joined, unsupported};
+use crate::layout::{Blocks, Column, Format, Last, Layout, Levels, Scales, Table};
+use crate::write::{Factors, New};
 
-const BLOCK: u64 = 2880;
+pub const BLOCK: u64 = 2880;
 /// No header is longer. A damaged file could have none that ends.
 const MOST_BLOCKS: u64 = 10_000;
 
@@ -157,9 +158,14 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
             _ => vec![],
         };
     }
-    let Some(all) = rows.checked_mul(samples) else { return damaged("it has an impossible shape") };
+    let Some(mut all) = rows.checked_mul(samples) else { return damaged("it has an impossible shape") };
+    // The last row can have less samples than the others.
+    if let Some(count) = number("NSTOT").filter(|count| !is_folded && *count < all && all - count < samples) {
+        all = count;
+    }
     let step = header.float("TBIN").filter(|_| !is_folded);
     Ok(Layout {
+        format: Format::Psrfits,
         step,
         start: start(&first, &header, step.unwrap_or(0.0) * samples as f64),
         headers: vec![first, header],
@@ -190,4 +196,183 @@ fn start(first: &Header, table: &Header, row: f64) -> Option<Moment> {
 fn numbers<const N: usize>(file: &dyn Source, at: u64, count: u64, make: fn([u8; N]) -> f64) -> Result<Vec<f64>> {
     let bytes = file.read_range(at..at + count * N as u64)?;
     Ok(bytes.as_chunks::<N>().0.iter().map(|bytes| make(*bytes)).collect())
+}
+
+/// The columns of a new table: their names and units, how many numbers they have, their type and its bytes.
+fn columns_for(new: &New) -> [(&'static str, &'static str, u64, char, u64); 7] {
+    let all = new.polarizations * new.channels;
+    let (kind, size) = match new.dtype {
+        DType::Int16 => ('I', 2),
+        DType::Float32 => ('E', 4),
+        _ => ('B', 1),
+    };
+    [
+        ("TSUBINT", "s", 1, 'D', 8),
+        ("OFFS_SUB", "s", 1, 'D', 8),
+        ("DAT_FREQ", "MHz", new.channels, 'D', 8),
+        ("DAT_WTS", "", new.channels, 'E', 4),
+        ("DAT_OFFS", "", all, 'E', 4),
+        ("DAT_SCL", "", all, 'E', 4),
+        ("DATA", "Jy", new.bytes(new.block) / size, kind, size),
+    ]
+}
+
+/// The bytes of a row of a new table.
+pub fn row_bytes(new: &New) -> u64 {
+    columns_for(new).iter().map(|(.., count, _, size)| count * size).sum()
+}
+
+/// What a row of a new table has in front of its samples.
+pub fn row_for(new: &New, factors: &Factors, row: u64, out: &mut Vec<u8>) {
+    let length = new.block as f64 * new.step;
+    out.extend(length.to_be_bytes());
+    // The middle of the row.
+    out.extend(((row as f64 + 0.5) * length).to_be_bytes());
+    let frequencies = new.frequencies.iter().copied().chain(std::iter::repeat(0.0));
+    frequencies.take(new.channels as usize).for_each(|number| out.extend(number.to_be_bytes()));
+    let all = new.polarizations * new.channels;
+    let factors = [(&factors.weights, new.channels, 1f32), (&factors.offsets, all, 0.0), (&factors.scales, all, 1.0)];
+    for (numbers, count, usual) in factors {
+        let numbers = numbers.iter().copied().chain(std::iter::repeat(usual));
+        numbers.take(count as usize).for_each(|number| out.extend(number.to_be_bytes()));
+    }
+}
+
+/// Both headers of a new file with so many samples.
+pub fn header_for(new: &New, samples: u64) -> Result<Vec<u8>> {
+    let int = |number: u64| Value::Int(number as i64);
+    let text = |text: &str| Value::Text(text.into());
+    let Some(middle) = new.middle()? else {
+        return Err(Error::Argument("PSRFITS needs the frequencies of the channels".into()));
+    };
+    let start = new.start.unwrap_or(Moment::of(0, 0.0));
+    let ((year, month, day), seconds) = (calendar(start.day), start.seconds);
+    // This one has whole milliseconds, and STT_OFFS the rest.
+    let time = (seconds * 1000.0 + 1e-3) as i64;
+    let [hours, minutes, time] = [time / 3_600_000, time / 60_000 % 60, time % 60_000];
+    let date = format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{:02}.{:03}", time / 1000, time % 1000);
+    let first = vec![
+        ("SIMPLE", Value::Bool(true)),
+        ("BITPIX", int(8)),
+        ("NAXIS", int(0)),
+        ("EXTEND", Value::Bool(true)),
+        ("HDRVER", text("6.1")),
+        ("FITSTYPE", text("PSRFITS")),
+        // Programs ask for these, also if nobody knows them.
+        ("OBSERVER", text("")),
+        ("PROJID", text("")),
+        ("TELESCOP", text("")),
+        ("ANT_X", Value::Float(0.0)),
+        ("ANT_Y", Value::Float(0.0)),
+        ("ANT_Z", Value::Float(0.0)),
+        ("FRONTEND", text("")),
+        ("NRCVR", int(new.polarizations.min(2))),
+        ("FD_POLN", text("LIN")),
+        ("FD_HAND", int(1)),
+        ("FD_SANG", Value::Float(0.0)),
+        ("FD_XYPH", Value::Float(0.0)),
+        ("BACKEND", text("")),
+        ("BECONFIG", text("")),
+        ("BE_PHASE", int(0)),
+        ("BE_DCC", int(0)),
+        ("BE_DELAY", Value::Float(0.0)),
+        ("TCYCLE", Value::Float(0.0)),
+        ("OBS_MODE", text("SEARCH")),
+        ("DATE-OBS", text(&date)),
+        ("OBSFREQ", Value::Float(middle.0)),
+        ("OBSBW", Value::Float(middle.1)),
+        ("OBSNCHAN", int(new.channels)),
+        ("CHAN_DM", Value::Float(0.0)),
+        ("SRC_NAME", text("")),
+        ("COORD_MD", text("J2000")),
+        ("EQUINOX", Value::Float(2000.0)),
+        ("RA", text("00:00:00")),
+        ("DEC", text("+00:00:00")),
+        ("BMAJ", Value::Float(0.0)),
+        ("BMIN", Value::Float(0.0)),
+        ("TRK_MODE", text("TRACK")),
+        ("FD_MODE", text("FA")),
+        ("FA_REQ", Value::Float(0.0)),
+        ("STT_IMJD", Value::Int(start.day)),
+        ("STT_SMJD", Value::Int(seconds as i64)),
+        ("STT_OFFS", Value::Float(seconds.fract())),
+        ("STT_LST", Value::Float(0.0)),
+    ];
+    const FIRST: [&str; 13] = [
+        "SIMPLE", "BITPIX", "NAXIS", "EXTEND", "FITSTYPE", "OBS_MODE", "DATE-OBS", "OBSFREQ", "OBSBW", "OBSNCHAN",
+        "STT_IMJD", "STT_SMJD", "STT_OFFS",
+    ];
+    let mut header = cards_for(joined(first, &new.headers[0], |name| FIRST.contains(&name)))?;
+    let columns = columns_for(new);
+    let mut table = vec![
+        ("XTENSION".to_owned(), text("BINTABLE")),
+        ("BITPIX".to_owned(), int(8)),
+        ("NAXIS".to_owned(), int(2)),
+        ("NAXIS1".to_owned(), int(row_bytes(new))),
+        ("NAXIS2".to_owned(), int(samples.div_ceil(new.block))),
+        ("PCOUNT".to_owned(), int(0)),
+        ("GCOUNT".to_owned(), int(1)),
+        ("TFIELDS".to_owned(), int(columns.len() as u64)),
+    ];
+    for (i, (name, unit, count, kind, _)) in (1..).zip(columns) {
+        table.push((format!("TTYPE{i}"), text(name)));
+        table.push((format!("TFORM{i}"), text(&format!("{count}{kind}"))));
+        if !unit.is_empty() {
+            table.push((format!("TUNIT{i}"), text(unit)));
+        }
+        let bits = new.block * new.bits.min(8);
+        if name == "DATA" && bits.is_multiple_of(8) {
+            let samples = bits / 8;
+            table.push((format!("TDIM{i}"), text(&format!("({},{},{samples})", new.channels, new.polarizations))));
+        }
+    }
+    let kind = match new.polarizations {
+        1 => "AA+BB",
+        2 => "AABB",
+        _ => "AABBCRCI",
+    };
+    let own = vec![
+        ("EXTNAME", text("SUBINT")),
+        ("EXTVER", int(1)),
+        ("INT_TYPE", text("TIME")),
+        ("INT_UNIT", text("SEC")),
+        ("SCALE", text("FluxDen")),
+        ("POL_TYPE", text(kind)),
+        ("NPOL", int(new.polarizations)),
+        ("TBIN", Value::Float(new.step)),
+        ("NBIN", int(1)),
+        ("NBITS", int(new.bits)),
+        ("ZERO_OFF", Value::Float(0.0)),
+        ("SIGNINT", int(u64::from(new.dtype == DType::Int8))),
+        ("NSUBOFFS", int(0)),
+        ("NCHAN", int(new.channels)),
+        ("CHAN_BW", Value::Float(middle.1 / new.channels as f64)),
+        ("NCHNOFFS", int(0)),
+        ("NSBLK", int(new.block)),
+        ("NSTOT", int(samples)),
+    ];
+    const SECOND: [&str; 20] = [
+        "XTENSION", "BITPIX", "PCOUNT", "GCOUNT", "TFIELDS", "THEAP", "EXTNAME", "INT_TYPE", "INT_UNIT", "NPOL",
+        "TBIN", "NBIN", "NBITS", "SIGNINT", "NSUBOFFS", "NCHAN", "CHAN_BW", "NCHNOFFS", "NSBLK", "NSTOT",
+    ];
+    // Also all that is about a column.
+    let is_own = |name: &str| {
+        let start = name.trim_end_matches(|letter: char| letter.is_ascii_digit());
+        let is_column = ["NAXIS", "TTYPE", "TFORM", "TUNIT", "TDIM", "TSCAL", "TZERO", "TNULL", "TDISP"];
+        SECOND.contains(&name) || is_column.contains(&start)
+    };
+    table.extend(joined(own, &new.headers[1], is_own));
+    header.extend(cards_for(table)?);
+    Ok(header)
+}
+
+/// Blocks with these cards.
+fn cards_for(values: Vec<(String, Value)>) -> Result<Vec<u8>> {
+    let mut header = vec![];
+    for (name, value) in values {
+        header.extend(card_of(&name, &value)?);
+    }
+    header.extend(b"END");
+    header.resize(header.len().next_multiple_of(BLOCK as usize), b' ');
+    Ok(header)
 }

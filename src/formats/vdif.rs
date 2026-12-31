@@ -9,7 +9,7 @@ use bolide_base::{DType, Result, Source, pool};
 use bolide_gather::{Origin, each_part};
 
 use crate::header::{Header, Moment, Value, damaged, day_of, unsupported, up_to};
-use crate::layout::{Blocks, Last, Layout, Levels};
+use crate::layout::{Blocks, Format, Last, Layout, Levels};
 
 /// The words of a header that every frame has.
 const WORDS: usize = 8;
@@ -315,6 +315,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
     let day = day_of(2000 + i64::from(first.epoch() / 2), if first.epoch().is_multiple_of(2) { 1 } else { 7 }, 1);
     let start = Moment::of(day, first.seconds() as f64);
     Ok(Layout {
+        format: Format::Vdif,
         step,
         // Without a rate, nobody knows when within the second.
         start: match step {

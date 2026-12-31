@@ -500,12 +500,15 @@ def boxcars(x: Tensor, widths: Sequence[int], dim: int = 0) -> Tensor:
     return torch.stack(found, -1).to(x.dtype).movedim(-2, dim % x.ndim)
 
 
-def quantize(x: Tensor, bits: int = 8, *, sigmas: float = 6.0, dim: int = 0) -> tuple[Tensor, Tensor, Tensor]:
+def quantize(
+    x: Tensor, bits: int = 8, *, sigmas: float = 6.0, dim: int = 0, signed: bool = False
+) -> tuple[Tensor, Tensor, Tensor]:
     """Whole numbers with few bits instead of floats: `x` is about `numbers * scale + offset`.
 
     All numbers up to `sigmas` standard deviations from the mean along `dim` keep their place, and those further out
     become the lowest or the highest one. With 4 bits and less it is a smaller range, which is best for noise. `write`
-    takes `scale` and `offset` for PSRFITS.
+    takes `scale` and `offset` for PSRFITS. With `signed`, half of the numbers are below 0, as in files with voltages:
+    `torch.view_as_real` gives both parts of complex ones.
     """
     if not 1 <= bits <= 8:
         raise ValueError("this is for 1 to 8 bits")
@@ -516,5 +519,10 @@ def quantize(x: Tensor, bits: int = 8, *, sigmas: float = 6.0, dim: int = 0) -> 
     sigmas = min(sigmas, {1: 0.798, 2: 1.494, 3: 2.051, 4: 2.514}.get(bits, sigmas))
     scale = 2 * sigmas * torch.where(deviation > 0, deviation, 1) / levels
     offset = mean - scale * levels / 2
-    numbers = ((x - offset) / scale).round().clamp(0, levels).to(torch.uint8)
+    numbers = ((x - offset) / scale).round().clamp(0, levels)
+    if signed:
+        lowest = 1 << bits - 1
+        numbers, offset = (numbers - lowest).to(torch.int8), offset + scale * lowest
+    else:
+        numbers = numbers.to(torch.uint8)
     return numbers, scale.squeeze(dim), offset.squeeze(dim)

@@ -1,9 +1,10 @@
 //! Voltages in files of PSRDADA. The header is a text of names and values, and all the rest is one block of samples.
 
-use bolide_base::{DType, Result, Source};
+use bolide_base::{DType, Error, Result, Source};
 
-use crate::header::{Header, Moment, Value, damaged, day_of, number, unsupported, up_to};
-use crate::layout::{Blocks, Last, Layout, Levels, band};
+use crate::header::{DAY, Header, Moment, Value, calendar, damaged, day_of, float, joined, number, unsupported, up_to};
+use crate::layout::{Blocks, Format, Last, Layout, Levels, band};
+use crate::write::New;
 
 /// The usual size of a header, and the largest one.
 const USUAL: u64 = 4096;
@@ -74,6 +75,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         start.later(before * step.unwrap_or(0.0))
     });
     Ok(Layout {
+        format: Format::Dada,
         step,
         start,
         frequencies: band(&header, "FREQ", "BW", channels, file),
@@ -95,6 +97,7 @@ fn start(header: &Header) -> Option<Moment> {
     let start = header.text("UTC_START").and_then(moment_of);
     start
         .map(|start| start.later(header.float("PICOSECONDS").unwrap_or(0.0) * 1e-12))
+        // This one has them already.
         .or_else(|| header.float("MJD_START").and_then(Moment::of_date))
 }
 
@@ -110,4 +113,85 @@ fn moment_of(text: &str) -> Option<Moment> {
     }
     let seconds = (time.next()?? * 60.0 + time.next()??) * 60.0 + time.next()??;
     Some(Moment::of(day_of(year, month, day), seconds))
+}
+
+/// The header of a new file with so many samples.
+pub fn header_for(new: &New, samples: u64) -> Result<Vec<u8>> {
+    const OWN: [&str; 18] = [
+        "HEADER",
+        "HDR_SIZE",
+        "NBIT",
+        "NDIM",
+        "NPOL",
+        "NCHAN",
+        "TSAMP",
+        "FREQ",
+        "BW",
+        "UTC_START",
+        "MJD_START",
+        "PICOSECONDS",
+        "OBS_OFFSET",
+        "OBS_OVERLAP",
+        "ORDER",
+        "FILE_SIZE",
+        "BYTES_PER_SECOND",
+        "RESOLUTION",
+    ];
+    let int = |number: u64| Value::Int(number as i64);
+    let mut own = vec![
+        ("HEADER", Value::Text("DADA".into())),
+        ("HDR_VERSION", Value::Text("1.0".into())),
+        ("DADA_VERSION", Value::Text("1.0".into())),
+        ("HDR_SIZE", int(USUAL)),
+        ("NBIT", int(new.bits)),
+        ("NDIM", int(new.parts)),
+        ("NPOL", int(new.polarizations)),
+        ("NCHAN", int(new.channels)),
+        ("TSAMP", Value::Float(new.step * 1e6)),
+        ("ORDER", Value::Text("TFP".into())),
+        ("RESOLUTION", int(new.bytes(1))),
+        ("FILE_SIZE", int(new.bytes(samples))),
+        ("OBS_OFFSET", int(0)),
+        ("OBS_OVERLAP", int(0)),
+    ];
+    if let Some((middle, width)) = new.middle()? {
+        own.extend([("FREQ", Value::Float(middle)), ("BW", Value::Float(width))]);
+    }
+    if let Some(start) = new.start {
+        // The time of this format has whole seconds, and some programs take the date instead.
+        let mut picoseconds = (start.seconds.fract() * 1e12).round() as i64;
+        let mut whole = Moment::of(start.day, start.seconds.floor());
+        if picoseconds == 1_000_000_000_000 {
+            (picoseconds, whole) = (0, whole.later(1.0));
+        }
+        let ((year, month, day), seconds) = (calendar(whole.day), whole.seconds as i64);
+        let time = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        own.push(("UTC_START", Value::Text(format!("{year:04}-{month:02}-{day:02}-{time}"))));
+        own.push(("PICOSECONDS", Value::Int(picoseconds)));
+        let date = format!("{:.15}", start.seconds / DAY);
+        own.push(("MJD_START", Value::Text(format!("{}{}", start.day, &date[1..]))));
+    }
+    let mut text = String::new();
+    for (name, value) in joined(own, &new.headers[0], |name| OWN.contains(&name)) {
+        let value = match value {
+            Value::Bool(value) => i64::from(value).to_string(),
+            Value::Int(value) => value.to_string(),
+            Value::Float(value) => float(value),
+            Value::Text(value) => value,
+        };
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || value.contains(['#', '\n', '\0'])
+            || name.contains('#')
+        {
+            return Err(Error::Argument(format!("the header of DADA cannot have {name:?} with such a value")));
+        }
+        text += &format!("{name:<16} {value}\n");
+    }
+    if text.len() as u64 >= USUAL {
+        return Err(Error::Argument(format!("a header of DADA has less than {USUAL} letters")));
+    }
+    let mut header = text.into_bytes();
+    header.resize(USUAL as usize, 0);
+    Ok(header)
 }

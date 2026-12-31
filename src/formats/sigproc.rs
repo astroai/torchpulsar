@@ -1,9 +1,28 @@
 //! Filterbank files and time series of SIGPROC.
 
-use bolide_base::{DType, Result, Source};
+use bolide_base::{DType, Error, Result, Source};
 
-use crate::header::{Header, Moment, Reader, Value, damaged, unsupported, up_to};
-use crate::layout::{Blocks, Last, Layout, Levels, even_frequencies};
+use crate::header::{Header, Moment, Reader, Value, damaged, joined, unsupported, up_to};
+use crate::layout::{Blocks, Format, Last, Layout, Levels, even_frequencies};
+use crate::write::New;
+
+const INTS: [&str; 12] = [
+    "telescope_id",
+    "machine_id",
+    "data_type",
+    "barycentric",
+    "pulsarcentric",
+    "nbits",
+    "nsamples",
+    "nchans",
+    "nifs",
+    "nbeams",
+    "ibeam",
+    "nbins",
+];
+const FLOATS: [&str; 10] =
+    ["az_start", "za_start", "src_raj", "src_dej", "tstart", "tsamp", "fch1", "foff", "refdm", "period"];
+const TEXTS: [&str; 2] = ["rawdatafile", "source_name"];
 
 /// The longest header. Only a table of frequencies makes one long.
 const LONGEST: u64 = 1 << 20;
@@ -23,13 +42,11 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
                 frequencies.push(reader.float()?);
                 continue;
             }
-            "telescope_id" | "machine_id" | "data_type" | "barycentric" | "pulsarcentric" | "nbits" | "nsamples"
-            | "nchans" | "nifs" | "nbeams" | "ibeam" | "nbins" => Value::Int(reader.int()?),
+            name if INTS.contains(&name) => Value::Int(reader.int()?),
+            name if FLOATS.contains(&name) => Value::Float(reader.float()?),
+            name if TEXTS.contains(&name) => Value::Text(reader.text()?),
             "npuls" => Value::Int(i64::from_le_bytes(reader.take()?)),
             "signed" => Value::Int(i8::from_le_bytes(reader.take()?).into()),
-            "az_start" | "za_start" | "src_raj" | "src_dej" | "tstart" | "tsamp" | "fch1" | "foff" | "refdm"
-            | "period" => Value::Float(reader.float()?),
-            "rawdatafile" | "source_name" => Value::Text(reader.text()?),
             // Nobody knows how many bytes follow such a name.
             _ => return unsupported(format!("the header of this file has the unknown name {name:?}")),
         };
@@ -65,6 +82,7 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         frequencies = even_frequencies(first, step, channels, file);
     }
     Ok(Layout {
+        format: Format::Sigproc,
         step: header.float("tsamp"),
         start: header.float("tstart").and_then(Moment::of_date),
         headers: vec![header],
@@ -80,4 +98,51 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         levels: Levels::Same,
         frequencies,
     })
+}
+
+/// The header of a new file.
+pub fn header_for(new: &New) -> Result<Vec<u8>> {
+    // Those of `Layout`, and some that are not true any more.
+    const OWN: [&str; 11] =
+        ["nchans", "nifs", "nbits", "signed", "tsamp", "tstart", "fch1", "foff", "nsamples", "nbins", "npuls"];
+    let int = |number: u64| Value::Int(number as i64);
+    // Most programs want to have these.
+    let mut own = vec![
+        ("telescope_id", int(0)),
+        ("machine_id", int(0)),
+        // Time series have another number than channels.
+        ("data_type", int(if new.channels == 1 { 2 } else { 1 })),
+        ("nchans", int(new.channels)),
+        ("nifs", int(new.polarizations)),
+        ("nbits", int(new.bits)),
+        ("tsamp", Value::Float(new.step)),
+    ];
+    if new.dtype.name().starts_with("int") {
+        own.push(("signed", int(1)));
+    }
+    if let Some((first, step)) = new.band()? {
+        own.extend([("fch1", Value::Float(first)), ("foff", Value::Float(step))]);
+    }
+    own.extend(new.start.map(|start| ("tstart", Value::Float(start.date()))));
+    let mut header = vec![];
+    let text = |header: &mut Vec<u8>, text: &str| {
+        header.extend((text.len() as i32).to_le_bytes());
+        header.extend(text.as_bytes());
+    };
+    text(&mut header, "HEADER_START");
+    for (name, value) in joined(own, &new.headers[0], |name| OWN.contains(&name)) {
+        text(&mut header, &name);
+        let known = (INTS.contains(&&*name), FLOATS.contains(&&*name), TEXTS.contains(&&*name));
+        match (known, value.int().and_then(|number| i32::try_from(number).ok()), value.float(), value.text()) {
+            _ if name == "signed" => header.push(1),
+            ((true, ..), Some(number), ..) => header.extend(number.to_le_bytes()),
+            ((_, true, _), _, Some(number), _) => header.extend(number.to_le_bytes()),
+            ((.., true), .., Some(value)) if value.len() < 80 => text(&mut header, value),
+            _ => {
+                return Err(Error::Argument(format!("the header of SIGPROC has no name {name:?} for such a value")));
+            }
+        }
+    }
+    text(&mut header, "HEADER_END");
+    Ok(header)
 }

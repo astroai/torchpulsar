@@ -1,0 +1,376 @@
+//! Writes recordings, some samples after the other. A file has its name only when it is complete.
+
+use std::fs;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use bolide_base::publish::Draft;
+use bolide_base::{DType, Error, Result, pool};
+use bolide_gather::{Block, Encoding, scatter, swap};
+
+use crate::formats::{dada, guppi, psrfits, sigproc};
+use crate::header::{Moment, Value, unsupported};
+use crate::layout::Format;
+
+/// A thread makes about so many bytes at a time, and so many are in memory at once.
+const PART: u64 = 1 << 20;
+const AT_ONCE: u64 = 1 << 25;
+
+/// What a new file is to have.
+#[derive(Clone, Debug)]
+pub struct New {
+    pub format: Format,
+    pub polarizations: u64,
+    pub channels: u64,
+    /// Two for the real and the imaginary part of a voltage, and otherwise one.
+    pub parts: u64,
+    pub dtype: DType,
+    pub bits: u64,
+    /// Seconds from one sample to the next.
+    pub step: f64,
+    pub start: Option<Moment>,
+    /// In MHz, or empty.
+    pub frequencies: Vec<f64>,
+    /// More values for the header, and for PSRFITS also for that of the table SUBINT. Those that say how the numbers
+    /// lie come from the numbers.
+    pub headers: [Vec<(String, Value)>; 2],
+    /// So many samples are in a block, or in a row of PSRFITS. The others have no blocks.
+    pub block: u64,
+}
+
+impl New {
+    /// The numbers of a sample.
+    pub fn sample(&self) -> u64 {
+        self.polarizations * self.channels * self.parts
+    }
+
+    /// The bytes that so many samples take in the file.
+    pub fn bytes(&self, samples: u64) -> u64 {
+        samples * self.sample() * self.bits / 8
+    }
+
+    /// The first channel and the distance to the next one, if they all have the same.
+    pub fn band(&self) -> Result<Option<(f64, f64)>> {
+        let (Some(first), Some(last)) = (self.frequencies.first(), self.frequencies.last()) else { return Ok(None) };
+        let steps = self.frequencies.len() as f64 - 1.0;
+        let step = if steps > 0.0 { (last - first) / steps } else { 0.0 };
+        let is_even = |(i, frequency): (usize, &f64)| (first + i as f64 * step - frequency).abs() <= 0.01 * step.abs();
+        if self.frequencies.iter().enumerate().all(is_even) {
+            return Ok(Some((*first, step)));
+        }
+        unsupported("this format has only channels that are all as far from each other")
+    }
+
+    /// The middle of the band and its width, which is negative if the first channel is the highest.
+    pub fn middle(&self) -> Result<Option<(f64, f64)>> {
+        let steps = self.channels as f64 - 1.0;
+        Ok(self.band()?.map(|(first, step)| (first + step * steps / 2.0, step * self.channels as f64)))
+    }
+
+    /// Whether files of this format can have such numbers.
+    pub fn has(&self) -> bool {
+        match (self.format, self.dtype, self.bits) {
+            (Format::Sigproc, DType::UInt8, 1 | 2 | 4 | 8)
+            | (Format::Sigproc, DType::Int8, 8)
+            | (Format::Sigproc, DType::UInt16 | DType::Int16, 16)
+            | (Format::Psrfits, DType::UInt8, 1 | 2 | 4 | 8)
+            | (Format::Psrfits, DType::Int8, 8)
+            | (Format::Psrfits | Format::Dada, DType::Int16, 16)
+            | (Format::Dada, DType::Int8, 8) => true,
+            (Format::Guppi, DType::UInt8, 2) | (Format::Guppi, DType::Int8, 4 | 8) => self.parts == 2,
+            (Format::Guppi, DType::Int16, 16) => self.parts == 2,
+            (Format::Sigproc | Format::Psrfits | Format::Dada, DType::Float32, 32) => true,
+            _ => false,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        let wrong = |what: String| Err(Error::Argument(what));
+        if !self.has() {
+            let hint = if self.dtype == DType::Float32 { ". ops.quantize makes whole numbers of floats" } else { "" };
+            let name = self.dtype.name();
+            return unsupported(format!(
+                "{} has no numbers of the type {name} with {} bits{hint}",
+                self.format.name(),
+                self.bits
+            ));
+        }
+        if self.parts == 2 && matches!(self.format, Format::Sigproc | Format::Psrfits) {
+            return unsupported(format!(
+                "{} is for intensities, and not for voltages with two parts",
+                self.format.name()
+            ));
+        }
+        let sample = self.polarizations.checked_mul(self.channels).and_then(|count| count.checked_mul(self.parts * 64));
+        if sample.is_none_or(|bits| bits == 0 || bits > 1 << 40) {
+            return wrong("there are no channels, or too many".into());
+        }
+        if !(self.sample() * self.bits).is_multiple_of(8) {
+            return unsupported("a sample has to end with a whole byte");
+        }
+        if !self.frequencies.is_empty() && self.frequencies.len() as u64 != self.channels {
+            let count = self.frequencies.len();
+            return wrong(format!("there are {count} frequencies for {} channels", self.channels));
+        }
+        if self.frequencies.iter().any(|number| !number.is_finite()) || !(self.step > 0.0 && self.step.is_finite()) {
+            return wrong("the frequencies have to be numbers, and the step more than 0".into());
+        }
+        if self.block == 0 || self.bytes(1).checked_mul(self.block).is_none_or(|bytes| bytes > 1 << 40) {
+            return wrong(format!("a block cannot have {} samples", self.block));
+        }
+        Ok(())
+    }
+
+    /// How many samples are best in a block, if somebody writes so many at once. All blocks are complete then, unless
+    /// only blocks that are much too small would be.
+    pub fn best_block(&self, samples: u64) -> u64 {
+        // Programs read and write one of them at a time.
+        let (bytes, most) = if self.format == Format::Guppi { (1 << 27, u64::MAX) } else { (1 << 22, 8192) };
+        let most = (bytes / self.bytes(1).max(1)).clamp(1, most);
+        let least = samples.div_ceil(most).max(1);
+        match (least..=least * 16).find(|blocks| samples.is_multiple_of(*blocks)) {
+            Some(blocks) => (samples / blocks).max(1),
+            // Raw files need complete ones.
+            None if self.format == Format::Guppi => samples,
+            None => most,
+        }
+    }
+
+    fn has_blocks(&self) -> bool {
+        matches!(self.format, Format::Psrfits | Format::Guppi)
+    }
+
+    /// What is in front of the first block, for so many samples in all.
+    fn header(&self, samples: u64) -> Result<Vec<u8>> {
+        match self.format {
+            Format::Sigproc => sigproc::header_for(self),
+            Format::Psrfits => psrfits::header_for(self, samples),
+            Format::Guppi => Ok(vec![]),
+            Format::Dada => dada::header_for(self, samples),
+            Format::Vdif => unsupported("nobody has taught us yet to write VDIF"),
+        }
+    }
+
+    /// Some samples as the file has them. `numbers` has all axes as tensors have them.
+    fn encode(&self, numbers: &[u8], samples: u64, out: &mut Vec<u8>) -> Result<()> {
+        let size = self.dtype.size();
+        let is_big = self.format == Format::Psrfits;
+        let swapped = (size > 1 && is_big != cfg!(target_endian = "big")).then_some(size);
+        let [polarizations, channels, parts] = [self.polarizations, self.channels, self.parts];
+        // So many numbers are between two neighbours on each axis in the file, if that is not as in tensors.
+        let strides = match self.format {
+            Format::Sigproc | Format::Psrfits | Format::Vdif => None,
+            Format::Dada => Some([self.sample(), parts, polarizations * parts]),
+            Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
+        };
+        let mut turned = vec![];
+        let numbers = if let Some([time, polarization, channel]) = strides {
+            turned.resize(numbers.len(), 0);
+            let mut block = Block::run(0, 0, 0, 1);
+            block.repeat(parts as usize, 1, 1);
+            block.repeat(channels as usize, parts, channel as usize);
+            block.repeat(polarizations as usize, channels * parts, polarization as usize);
+            block.repeat(samples as usize, self.sample(), time as usize);
+            scatter(numbers, 0, &block, Encoding::Plain { size, swapped }, &mut turned)?;
+            &turned[..]
+        } else {
+            numbers
+        };
+        if self.bits < 8 {
+            return pack(numbers, self.bits, self.dtype == DType::Int8, self.format != Format::Sigproc, out);
+        }
+        let first = out.len();
+        out.extend_from_slice(numbers);
+        if strides.is_none() {
+            swap(&mut out[first..], swapped);
+        }
+        Ok(())
+    }
+}
+
+/// Put several numbers with few bits into each byte. `numbers` has a byte for each.
+fn pack(numbers: &[u8], bits: u64, is_signed: bool, is_big: bool, out: &mut Vec<u8>) -> Result<()> {
+    let highest = (1u8 << bits) - 1;
+    // Half of them are for numbers below 0.
+    let shift = if is_signed { 1 << (bits - 1) } else { 0 };
+    if numbers.iter().fold(0, |all, number| all | number.wrapping_add(shift)) > highest {
+        return Err(Error::Argument(format!("a number does not fit into {bits} bits")));
+    }
+    let count = (8 / bits) as usize;
+    let places: Vec<u64> = (0..count as u64).map(|i| if is_big { 8 - bits - i * bits } else { i * bits }).collect();
+    out.extend(numbers.chunks(count).map(|numbers| {
+        numbers.iter().zip(&places).fold(0, |byte, (number, place)| byte | (number & highest) << place)
+    }));
+    Ok(())
+}
+
+/// What PSRFITS has beside the numbers: `(number - ZERO_OFF) * scale + offset`, and the weight of each channel. Empty
+/// ones stand for 1, 0 and 1.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Factors {
+    /// For each channel of each polarization.
+    pub scales: Vec<f32>,
+    pub offsets: Vec<f32>,
+    /// For each channel.
+    pub weights: Vec<f32>,
+}
+
+/// A file that is being written. If it is dropped before [`Writer::finish`], there is no file.
+pub struct Writer {
+    path: PathBuf,
+    draft: Draft,
+    file: fs::File,
+    new: New,
+    samples: u64,
+    blocks: u64,
+    /// The samples of a block that is not complete yet.
+    pending: Vec<u8>,
+    factors: Factors,
+}
+
+impl Writer {
+    pub fn create(path: &Path, new: New, replaces: bool) -> Result<Writer> {
+        new.check()?;
+        let header = new.header(0)?;
+        let failed = |error: io::Error| Error::io(path, &error);
+        let (draft, mut file) = Draft::new(path, replaces, ".torchpulsar").map_err(failed)?;
+        file.write_all(&header).map_err(failed)?;
+        Ok(Writer {
+            path: path.into(),
+            draft,
+            file,
+            new,
+            samples: 0,
+            blocks: 0,
+            pending: vec![],
+            factors: Factors::default(),
+        })
+    }
+
+    /// Whether numbers of this type and shape can follow the ones that are there.
+    pub fn check(&self, shape: &[usize], dtype: DType) -> Result<()> {
+        let New { polarizations, channels, parts, .. } = self.new;
+        let mut axes = vec![polarizations, channels];
+        let is_complex = dtype == DType::Complex64;
+        if parts == 2 && !is_complex {
+            axes.push(2);
+        }
+        let is_same = shape.get(1..).is_some_and(|shape| shape.iter().map(|len| *len as u64).eq(axes));
+        let is_type = if is_complex { parts == 2 && self.new.dtype == DType::Float32 } else { dtype == self.new.dtype };
+        if is_same && is_type {
+            return Ok(());
+        }
+        Err(Error::Argument("all samples of a file have the same type, polarizations and channels".into()))
+    }
+
+    /// Write more samples: all numbers of the first one, with its polarizations, channels and parts, and so on.
+    pub fn append(&mut self, numbers: &[u8], factors: Factors) -> Result<()> {
+        let sample = self.new.sample() as usize * self.new.dtype.size();
+        if !numbers.len().is_multiple_of(sample) {
+            return Err(Error::Argument("the last sample is not complete".into()));
+        }
+        let channels = self.new.channels as usize;
+        let all = channels * self.new.polarizations as usize;
+        for (numbers, count) in [(&factors.scales, all), (&factors.offsets, all), (&factors.weights, channels)] {
+            if !numbers.is_empty() && self.new.format != Format::Psrfits {
+                return Err(Error::Argument("only PSRFITS has scales, offsets and weights".into()));
+            }
+            if !numbers.is_empty() && numbers.len() != count {
+                let text = format!("scales and offsets need {all} numbers, and weights {channels}");
+                return Err(Error::Argument(text));
+            }
+        }
+        if !self.pending.is_empty() && factors != self.factors {
+            return Err(Error::Argument(format!(
+                "a row of PSRFITS has {} samples, and all of them the same scales. Write as many at a time",
+                self.new.block
+            )));
+        }
+        self.factors = factors;
+        self.samples += (numbers.len() / sample) as u64;
+        let is_same = self.new.bits >= 8 && (self.new.dtype.size() == 1 || cfg!(target_endian = "little"));
+        if self.new.format == Format::Sigproc && is_same {
+            return self.file.write_all(numbers).map_err(|error| Error::io(&self.path, &error));
+        }
+        let block = if self.new.has_blocks() { self.new.block } else { (PART / sample as u64).max(1) };
+        let block = usize::try_from(block).unwrap_or(usize::MAX).saturating_mul(sample);
+        let mut numbers = numbers;
+        if !self.pending.is_empty() {
+            let missing;
+            (missing, numbers) = numbers.split_at((block - self.pending.len()).min(numbers.len()));
+            self.pending.extend_from_slice(missing);
+            if self.pending.len() < block {
+                return Ok(());
+            }
+            let pending = std::mem::take(&mut self.pending);
+            self.blocks(&[&pending])?;
+        }
+        let (whole, rest) = numbers.split_at(numbers.len() / block * block);
+        let blocks: Vec<&[u8]> = whole.chunks_exact(block).collect();
+        for blocks in blocks.chunks((AT_ONCE as usize / block).max(1)) {
+            self.blocks(blocks)?;
+        }
+        if self.new.has_blocks() {
+            self.pending.extend_from_slice(rest);
+        } else if !rest.is_empty() {
+            self.blocks(&[rest])?;
+        }
+        Ok(())
+    }
+
+    fn blocks(&mut self, blocks: &[&[u8]]) -> Result<()> {
+        let sample = self.new.sample() * self.new.dtype.size() as u64;
+        let (new, factors, first) = (&self.new, &self.factors, self.blocks);
+        let parts = blocks.iter().enumerate().collect();
+        let made = pool::map_each(parts, pool::available(), |(i, numbers): (usize, &&[u8])| {
+            let samples = numbers.len() as u64 / sample;
+            let mut out = Vec::with_capacity(new.bytes(samples) as usize + 4096);
+            match new.format {
+                Format::Psrfits => psrfits::row_for(new, factors, first + i as u64, &mut out),
+                Format::Guppi => out = guppi::header_for(new, first + i as u64)?,
+                _ => (),
+            }
+            new.encode(numbers, samples, &mut out)?;
+            Ok::<_, Error>(out)
+        })?;
+        for bytes in made {
+            self.file.write_all(&bytes).map_err(|error| Error::io(&self.path, &error))?;
+        }
+        self.blocks += blocks.len() as u64;
+        Ok(())
+    }
+
+    /// Complete the file and give it its name. Until then, nobody sees it.
+    pub fn finish(mut self) -> Result<()> {
+        if self.samples == 0 {
+            return Err(Error::Argument("there are no samples to write".into()));
+        }
+        if !self.pending.is_empty() {
+            let sample = self.new.sample() as usize * self.new.dtype.size();
+            if self.new.format == Format::Guppi {
+                return Err(Error::Argument(format!(
+                    "the last block has only {} of {} samples, and a raw file has no way to say so",
+                    self.pending.len() / sample,
+                    self.new.block
+                )));
+            }
+            // The header says how many samples there are, so nobody takes these for some.
+            let mut pending = std::mem::take(&mut self.pending);
+            pending.resize(sample * self.new.block as usize, 0);
+            self.blocks(&[&pending])?;
+        }
+        let header = self.new.header(self.samples)?;
+        let mut end = vec![];
+        if self.new.format == Format::Psrfits {
+            let size = header.len() as u64 + self.blocks * psrfits::row_bytes(&self.new);
+            end.resize((size.next_multiple_of(psrfits::BLOCK) - size) as usize, 0);
+        }
+        let mut complete = || {
+            self.file.write_all(&end)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&header)
+        };
+        let done = complete().and_then(|()| self.draft.publish(self.file, false));
+        done.map_err(|error| Error::io(&self.path, &error))
+    }
+}
