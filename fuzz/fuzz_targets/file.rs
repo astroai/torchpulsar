@@ -1,7 +1,7 @@
 //! Any bytes are a file, or an error. A window has the same numbers as the whole.
 //!
 //!     python fuzz/seeds.py fuzz/corpus/file
-//!     cargo +nightly fuzz run file -- -max_len=30000 -rss_limit_mb=4000
+//!     cargo +nightly fuzz run file -- -max_len=100000 -rss_limit_mb=4000
 
 #![no_main]
 
@@ -10,7 +10,7 @@ use bolide_base::file::Bytes;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use torchpulsar::file::File;
-use torchpulsar::layout::Last;
+use torchpulsar::layout::{Blocks, Hints, Last};
 use torchpulsar::read::{Numbers, Open, Span, column, read};
 use torchpulsar::recording::Recording;
 
@@ -29,13 +29,21 @@ fn look(open: &Open, seed: u64) -> Result<()> {
     }
     let mut lens = shape;
     lens[0] = samples;
-    let whole = lens.map(Span::all);
+    let mut whole = lens.map(Span::all);
     let mut random = seed;
     let mut next = |below: u64| {
         random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (random >> 33) % below
     };
-    let part = lens.map(|len| {
+    // Most faults would be where one block ends and the next one begins.
+    let block = match &open.layout.blocks {
+        Blocks::Even { samples, .. } | Blocks::Chunks { samples } => *samples,
+        Blocks::Listed(places) => places[0].count,
+        Blocks::Frames(frames) => frames.samples,
+    };
+    let edge = (1 + next(3)).saturating_mul(block).saturating_sub(next(samples));
+    whole[0].start = edge.min(shape[0] - samples);
+    let mut part = lens.map(|len| {
         let (start, step) = (next(len), 1 + next(3));
         Span { start, count: 1 + next((len - start).div_ceil(step)) as usize, step }
     });
@@ -43,6 +51,7 @@ fn look(open: &Open, seed: u64) -> Result<()> {
     for (span, len) in part.iter().zip(lens) {
         places = places.iter().flat_map(|place| span.places().map(move |i| place * len + i)).collect();
     }
+    part[0].start += whole[0].start;
     for numbers in [Numbers::Raw, Numbers::Scaled { is_weighted: true }] {
         // Complex numbers have both parts.
         let is_complex = open.layout.last == Last::Parts && numbers != Numbers::Raw;
@@ -77,7 +86,11 @@ fn same(found: &[u8], wanted: &[u8], numbers: Numbers) -> bool {
 
 fuzz_target!(|bytes: &[u8]| {
     let seed = bytes.iter().fold(1u64, |all, byte| all.wrapping_mul(31).wrapping_add(u64::from(*byte)));
-    if let Ok(file) = File::of(Bytes(Arc::new(bytes.to_vec())), "bytes") {
+    let bytes = Arc::new(bytes.to_vec());
+    let open = |hints| File::of(Bytes(bytes.clone()), "bytes", hints);
+    // A file of Mark 5B does not say how many channels it has.
+    let more = Hints { channels: Some(1 << (seed % 5)), day: Some(59000.0), ..Hints::default() };
+    if let Ok(file) = open(Hints::default()).or_else(|_| open(more)) {
         let _ = file.with(|open| look(open, seed));
         let _ = Recording::open(vec![file], true).and_then(|recording| recording.gaps());
     }

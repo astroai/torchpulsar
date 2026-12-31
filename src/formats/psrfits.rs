@@ -108,7 +108,9 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
     let (polarizations, channels) = (header.count("NPOL")?, header.count("NCHAN")?);
     let number = |name| header.int(name).and_then(|number| u64::try_from(number).ok());
     let bins = number("NBIN").unwrap_or(1).max(1);
-    let is_folded = bins > 1 || first.text("OBS_MODE").is_some_and(|mode| mode != "SEARCH");
+    // Older files write SRCH for a search, but no folded one has more than a sample in a row.
+    let is_other = first.text("OBS_MODE").is_some_and(|mode| mode != "SEARCH");
+    let is_folded = bins > 1 || (is_other && number("NSBLK").is_none_or(|samples| samples <= 1));
     let samples = if is_folded { 1 } else { header.count("NSBLK")? };
     if data.is_scaled {
         return unsupported("the numbers of this file have the scales TSCAL and TZERO, which PSRFITS does not");
@@ -143,8 +145,10 @@ pub fn layout(file: &dyn Source) -> Result<Layout> {
         }
         found => Ok(found),
     };
+    let zero = header.float("ZERO_OFF").unwrap_or(0.0) as f32;
     let scales = Scales {
-        zero: header.float("ZERO_OFF").unwrap_or(0.0) as f32,
+        // Files from before 3.7 of the format was final have it with the other sign. No number is below 0 there.
+        zero: if dtype == DType::UInt8 { zero.abs() } else { zero },
         scale: per_channel("DAT_SCL", polarizations.checked_mul(channels))?,
         offset: per_channel("DAT_OFFS", polarizations.checked_mul(channels))?,
         weight: per_channel("DAT_WTS", Some(channels))?,

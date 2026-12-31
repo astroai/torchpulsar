@@ -10,7 +10,8 @@ use bolide_gather::{Block, Encoding, Gather, Goal, Origin, Repeat, each_part, sc
 use torchhdf5::Dataset;
 
 use crate::formats::hdf5;
-use crate::formats::vdif::{Found, Frames};
+use crate::formats::mark4::Tracks;
+use crate::frames::{Found, Frames, Kind};
 use crate::header::unsupported;
 use crate::layout::{Blocks, Column, Last, Layout, Levels, Scales};
 
@@ -511,7 +512,7 @@ fn each_places(frames: &Frames, time: Span, mut take: impl FnMut(Range<u64>, Ran
     }
 }
 
-/// Numbers in the frames of VDIF.
+/// Numbers in frames.
 fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &mut Vec<Lost>) -> Result<()> {
     let layout = &*open.layout;
     let [time, threads, ..] = *part;
@@ -536,20 +537,39 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
             }
             for (place, found) in places.zip(found.chunks_exact(frames.threads.len())) {
                 let start = place * frames.samples;
-                let within = within(time, start..start + frames.samples);
-                let within = within.start.max(indices.start)..within.end.min(indices.end);
-                if within.is_empty() {
+                let wanted = |samples: Range<u64>| {
+                    let within = within(time, start + samples.start..start + samples.end);
+                    let start = within.start.max(indices.start);
+                    start..within.end.min(indices.end).max(start)
+                };
+                // Some may have a header in their place.
+                let (hidden, within) = (wanted(0..frames.hidden), wanted(frames.hidden..frames.samples));
+                if hidden.is_empty() && within.is_empty() {
                     continue;
                 }
                 let first = time.start + within.start as u64 * time.step - start;
-                let (from, steps) = steps(layout, &one, first, within.len());
+                let (from, steps) = steps(layout, &one, first, within.len().max(1));
                 // The other threads are between two samples.
                 let steps = steps.map(|step| if step.to == thread_len { Step { to: row, ..step } } else { step });
                 for (i, thread) in threads.places().enumerate() {
                     let Some(at) = found[thread as usize].and_then(Found::numbers) else {
-                        lost.push(Lost { indices: within.clone(), polarization: Some(i) });
+                        lost.push(Lost {
+                            indices: hidden.start.min(within.start)..within.end.max(hidden.end),
+                            polarization: Some(i),
+                        });
                         continue;
                     };
+                    if !hidden.is_empty() {
+                        lost.push(Lost { indices: hidden.clone(), polarization: Some(i) });
+                    }
+                    if within.is_empty() {
+                        continue;
+                    }
+                    if let Kind::Mark4(tracks) = &frames.kind {
+                        let frame = &bytes[at..at + frames.size as usize];
+                        in_tracks(tracks, frame, from, &steps, within.start * row, out)?;
+                        continue;
+                    }
                     let numbers = bytes_of(at as u64, layout.bits, from, extent(&steps));
                     let numbers = &bytes[numbers.start as usize..numbers.end as usize];
                     let first = (from * layout.bits % 8 / layout.bits) as usize;
@@ -560,6 +580,28 @@ fn in_frames(open: &Open, frames: &Frames, part: &Part, out: &mut [u8], lost: &m
         });
     });
     done
+}
+
+/// The numbers of a box within a frame whose bits are in several tracks.
+fn in_tracks(tracks: &Tracks, frame: &[u8], from: u64, steps: &[Step], to: usize, out: &mut [u8]) -> Result<()> {
+    let time = steps.iter().position(|step| step.axis == 0).expect("all axes are there");
+    let (bytes, numbers) = tracks.word();
+    // As many samples at a time as a cache has room for.
+    let at_once = (TILE as u64 / steps[time].from).max(1) as usize;
+    let mut some = steps.to_vec();
+    UNPACKED.with_borrow_mut(|memory| {
+        for first in (0..steps[time].count).step_by(at_once) {
+            some[time].count = at_once.min(steps[time].count - first);
+            let from = from + first as u64 * steps[time].from;
+            let words = from / numbers..(from + extent(&some)).div_ceil(numbers);
+            let unpacked = room(memory, ((words.end - words.start) * numbers) as usize)?;
+            tracks.unpack(&frame[(words.start * bytes) as usize..(words.end * bytes) as usize], unpacked);
+            let mut block = Block::run(0, from, to + first * steps[time].to, 1);
+            some.iter().for_each(|step| block.repeat(step.count, step.from, step.to));
+            scatter(unpacked, words.start * numbers, &block, Encoding::Plain { size: 1, swapped: None }, out)?;
+        }
+        Ok(())
+    })
 }
 
 /// Numbers from the one with the number `first` on, each with a byte of its own.
@@ -743,10 +785,12 @@ pub fn column(open: &Open, name: &str) -> Result<Array> {
     let len = count(column.count)? * dtype.size();
     if len > 0 {
         let out = array.bytes_mut();
-        for (row, out) in (0..table.rows).zip(out.chunks_exact_mut(len)) {
-            let read = open.origin.read_at(out, table.at + row * table.row + column.at);
-            read.map_err(|error| open.at(error))?;
-        }
+        let at = |row: u64| table.at + row * table.row + column.at;
+        // A server can take a while for each, so all are asked for at once.
+        let ask = |row: usize| open.origin.prepare(at(row as u64)..at(row as u64) + len as u64);
+        let rows = (0..table.rows).zip(out.chunks_exact_mut(len)).collect();
+        each_part(rows, len, pool::available(), ask, |(row, out)| open.origin.read_at(out, at(row)))
+            .map_err(|error| open.at(error))?;
         if cfg!(target_endian = "little") {
             swap(out, (dtype.size() > 1).then_some(dtype.size()));
         }

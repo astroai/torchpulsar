@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
 
 use super::File;
-use crate::formats::hdf5;
+use crate::formats::{hdf5, presto};
 use crate::header::{Moment, Value};
 use crate::layout::{Format, Frequencies, Last, Layout};
 use crate::write::{self, Factors, New};
@@ -236,7 +236,10 @@ impl Writer {
 /// Begin a new recording, whose samples come later with `Writer.write`.
 ///
 /// The ending of `path` says what file it is, or `format` does: "sigproc" (.fil and .tim), "psrfits" (.fits and .sf),
-/// "guppi" (.raw), "dada", or "hdf5" (.h5) for a filterbank as those of Breakthrough Listen, packed without loss.
+/// "guppi" (.raw), "dada", "vdif", or "hdf5" (.h5) for a filterbank as those of Breakthrough Listen, packed without
+/// loss. VDIF needs a `start`, and has the numbers from 0 to 2^bits - 1 that `File` reads from it. "presto" (.dat) is
+/// for a time series of a single channel, and writes its header into `.inf` beside it. There, `frequencies` are those of
+/// the channels that were added up, and `header={"DM": …}` says how.
 ///
 /// `step` is in seconds, and `frequencies` has the middle of each channel in MHz. `start` is when the first sample began:
 /// a day, as a modified Julian date, and the seconds since then, or a single such date with less precision. All of these
@@ -246,7 +249,7 @@ impl Writer {
 /// is not used, because the numbers themselves and these arguments say so.
 ///
 /// The numbers have the `bits` of their type if nothing else is given. `block` is how many samples are in a row of
-/// PSRFITS, in a block of GUPPI or in a chunk of HDF5.
+/// PSRFITS, in a block of GUPPI, in a frame of VDIF or in a chunk of HDF5.
 #[pyfunction]
 #[pyo3(signature = (path, *, like=None, step=None, frequencies=None, start=None, bits=None, header=None,
                     subint_header=None, block=None, format=None, overwrite=false))]
@@ -268,11 +271,11 @@ pub fn create(
     let ending = path.extension().and_then(|ending| ending.to_str());
     let Some(format) = format.as_deref().or(ending).and_then(Format::of) else {
         return wrong(
-            "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\" or \"hdf5\", if the name does not say so",
+            "format has to be \"sigproc\", \"psrfits\", \"guppi\", \"dada\", \"vdif\", \"presto\" or \"hdf5\", if the name does not say so",
         );
     };
-    if format == Format::Vdif {
-        return Err(Error::Unsupported("nobody has taught us yet to write VDIF".into()).into());
+    if matches!(format, Format::Mark5b | Format::Mark4) {
+        return Err(Error::Unsupported(format!("nothing here writes {}", format.name())).into());
     }
     let like: Option<&Layout> = like.as_ref().map(|file| &*file.get().recording.layout);
     let Some(step) = step.or(like.and_then(|like| like.step)) else {
@@ -303,6 +306,7 @@ pub fn create(
     match like.map(|like| (like.format, format, &like.headers[0])) {
         Some((Format::Sigproc, Format::Hdf5, header)) => headers[0] = hdf5::from_sigproc(header),
         Some((Format::Hdf5, Format::Sigproc, header)) => headers[0] = hdf5::to_sigproc(header),
+        Some((Format::Sigproc, Format::Presto, header)) => headers[0] = presto::from_sigproc(header),
         _ => (),
     }
     if format != Format::Psrfits && subint_header.is_some() {

@@ -3,23 +3,26 @@
 mod shifts;
 mod write;
 
+use std::sync::Arc;
+
 use bolide_base::file::Bytes;
 use bolide_base::python::index::Selection;
 use bolide_base::python::{Goal, Library};
 use bolide_base::{Error, recent};
 use bolide_far::python::{Given, away};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyFileNotFoundError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 
-use crate::file::File as Source;
+use crate::file::{File as Source, at, small, small_from_store};
+use crate::formats::presto::{Series, series_of};
 use crate::header::{Header, Value};
-use crate::layout::Last;
+use crate::layout::{Hints, Last};
 use crate::read::{Numbers, Part, Span};
 use crate::recording::Recording;
 
-/// A recording: a file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5, or several of them as one. `file[0:4096]` reads
-/// these samples.
+/// A recording: a file of SIGPROC, PSRFITS, PRESTO, GUPPI, DADA, VDIF, Mark 5B, Mark 4 or HDF5, or several as one.
+/// `file[0:4096]` reads these samples.
 ///
 /// Its axes are samples, polarizations and channels. Folded data have subintegrations instead of samples, and the bins
 /// of the pulse as a last axis. For voltages with two parts, the last axis has the real and the imaginary one.
@@ -29,6 +32,7 @@ struct File {
     /// What was given to `open`, for another process.
     source: Py<PyAny>,
     gaps: bool,
+    hints: Hints,
     goal: Goal,
 }
 
@@ -98,7 +102,7 @@ impl File {
         self.lens(Numbers::Raw).len()
     }
 
-    /// "sigproc", "psrfits", "guppi", "dada", "vdif" or "hdf5".
+    /// "sigproc", "psrfits", "guppi", "dada", "vdif", "mark5b", "mark4", "hdf5" or "presto".
     #[getter]
     fn format(&self) -> &'static str {
         self.recording.layout.format.name()
@@ -122,16 +126,26 @@ impl File {
         self.recording.layout.step
     }
 
-    /// The middles of the channels in MHz, in the order of the file. PSRFITS has them in each row, and these are of
-    /// the first.
+    /// The middles of the channels in MHz, in the order of the file, as an `array.array` of Python. PSRFITS has them in
+    /// each row, and these are of the first.
     #[getter]
-    fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let all = self.recording.layout.frequencies.iter();
-        // A damaged file can claim to have more channels than there is room for.
-        Vec::<f64>::new()
-            .try_reserve_exact(all.len())
-            .map_err(|_| Error::Memory(format!("there is no room for the frequencies of {} channels", all.len())))?;
-        PyList::new(py, all)
+    fn frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        /// So many at a time, so that they are not in memory twice.
+        const AT_ONCE: u64 = 1 << 20;
+        let frequencies = &self.recording.layout.frequencies;
+        let count = frequencies.count().unwrap_or(0);
+        let all = py.import("array")?.getattr("array")?.call1(("d",))?;
+        for first in (0..count).step_by(AT_ONCE as usize) {
+            let channels = first..count.min(first + AT_ONCE);
+            let bytes = PyBytes::new_with(py, 8 * (channels.end - channels.start) as usize, |bytes| {
+                let numbers = bytes.as_chunks_mut().0.iter_mut();
+                numbers.zip(channels).for_each(|(number, channel)| *number = frequencies.get(channel).to_ne_bytes());
+                Ok(())
+            })?;
+            // A damaged file can claim to have more channels than there is room for, and Python says so.
+            all.call_method1("frombytes", (bytes,))?;
+        }
+        Ok(all)
     }
 
     /// The channels whose middles are from `low` to `high` MHz, as a slice for an index: `file[:, :, file.channels(1400,
@@ -248,7 +262,9 @@ impl File {
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let open = py.import("torchpulsar._native")?.getattr("open")?;
         let (library, device) = self.goal.names(py)?;
-        (open, (&self.source, library, device, self.gaps).into_pyobject(py)?).into_pyobject(py)
+        let Hints { channels, bits, step, day, .. } = self.hints;
+        let given = (&self.source, library, device, self.gaps, channels, bits, step, day);
+        (open, given.into_pyobject(py)?).into_pyobject(py)
     }
 }
 
@@ -299,27 +315,86 @@ fn many<'py>(source: &Bound<'py, PyAny>) -> PyResult<Option<Vec<Bound<'py, PyAny
     if is_list { source.try_iter()?.collect::<PyResult<_>>().map(Some) } else { Ok(None) }
 }
 
+/// A time series of PRESTO is a file `.dat` with nothing but numbers, and `.inf` beside it. The name of either stands
+/// for both, and this gives that of the numbers, with what the other one says.
+fn series<'py>(source: &Bound<'py, PyAny>) -> PyResult<Option<(Bound<'py, PyAny>, Arc<Series>)>> {
+    let py = source.py();
+    let name = py.import("os")?.call_method1("fspath", (source,)).and_then(|name| name.extract::<String>());
+    let Ok(name) = name else { return Ok(None) };
+    let is_header = name.ends_with(".inf");
+    let Some(stem) = name.strip_suffix(".inf").or(name.strip_suffix(".dat")) else { return Ok(None) };
+    let of = |ending: &str| PyString::new(py, &format!("{stem}.{ending}")).into_any();
+    let text = Given::of(&of("inf")).and_then(|given| {
+        away(py, || match given {
+            Given::Path(path) => small(&path).map_err(|error| at(error, &path.display().to_string())),
+            Given::Store(store, name) => small_from_store(store).map_err(|error| at(error, &name)),
+            Given::Bytes(_) => unreachable!("a name is not the bytes"),
+        })
+    });
+    match text.map(|text| series_of(&String::from_utf8_lossy(&text))) {
+        Ok(Some(series)) => Ok(Some((of("dat"), Arc::new(series)))),
+        // Other files end with .dat as well, and need nothing beside them.
+        Err(error)
+            if !is_header
+                && (error.is_instance_of::<PyFileNotFoundError>(py)
+                    || error.is_instance_of::<PyPermissionError>(py)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+        Ok(None) if is_header => Err(Error::File(format!("{name} is no header of PRESTO")).into()),
+        Ok(None) => Ok(None),
+    }
+}
+
 /// Open a path, an address such as "https://…" or "s3://…", a file that is open in Python, or bytes. `library` says
 /// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch and JAX can
 /// have them on another `device`, such as "cuda:1". JAX also takes one of `jax.devices()` or a sharding.
 ///
 /// A list of them is one recording. The dates in the headers say in which order they are, and no sample may be missing
 /// between them. With `gaps`, some may be, and these are 0.
+///
+/// The others are for what a file does not say itself. Mark 5B has no number of `channels`, nor of `bits`, which are 2
+/// if nobody gives them. Frames that are shorter than a second need a `step`, the seconds from one sample to the next.
+/// The dates of Mark 5B and Mark 4 leave out the thousands of days, or the decade: `near` is a modified Julian date
+/// that is less than 500 days from the recording, or 5 years. Without it, `start` is None.
 #[pyfunction]
-#[pyo3(signature = (source, library=Library::PyTorch, device=None, gaps=false))]
-fn open(source: &Bound<'_, PyAny>, library: Library, device: Option<Bound<'_, PyAny>>, gaps: bool) -> PyResult<File> {
+#[pyo3(signature = (
+    source, library=Library::PyTorch, device=None, gaps=false, channels=None, bits=None, step=None, near=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn open(
+    source: &Bound<'_, PyAny>,
+    library: Library,
+    device: Option<Bound<'_, PyAny>>,
+    gaps: bool,
+    channels: Option<u64>,
+    bits: Option<u64>,
+    step: Option<f64>,
+    near: Option<f64>,
+) -> PyResult<File> {
     let goal = Goal::new(library, device)?;
+    if near.is_some_and(|day| !(1.0..1e7).contains(&day)) {
+        return Err(PyValueError::new_err("near= is a modified Julian date, such as 59000"));
+    }
+    let hints = Hints { channels, bits, step, day: near, series: None };
     let items = many(source)?.unwrap_or_else(|| vec![source.clone()]);
-    let given = items.iter().map(Given::of).collect::<PyResult<Vec<_>>>()?;
+    let mut given = vec![];
+    for item in &items {
+        given.push(match series(item)? {
+            Some((numbers, series)) => (Given::of(&numbers)?, Hints { series: Some(series), ..hints.clone() }),
+            None => (Given::of(item)?, hints.clone()),
+        });
+    }
     let recording = away(source.py(), || {
-        let files = given.into_iter().map(|given| match given {
-            Given::Path(path) => Ok(Source::at(path)),
-            Given::Bytes(bytes) => Source::of(Bytes(bytes), "bytes"),
-            Given::Store(store, name) => Source::from_store(store, &name),
+        let files = given.into_iter().map(|(given, hints)| match given {
+            Given::Path(path) => Ok(Source::at(path, hints)),
+            Given::Bytes(bytes) => Source::of(Bytes(bytes), "bytes", hints),
+            Given::Store(store, name) => Source::from_store(store, &name, hints),
         });
         Recording::open(files.collect::<bolide_base::Result<_>>()?, gaps)
     })?;
-    Ok(File { recording, source: source.clone().unbind(), gaps, goal })
+    Ok(File { recording, source: source.clone().unbind(), gaps, hints, goal })
 }
 
 /// Keeps no more than so many bytes of unpacked chunks of HDF5, for whoever wants another part of them. That is for all

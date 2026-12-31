@@ -104,7 +104,7 @@ def test_channels(tmp_path):
         file.channels(4, 6)
     breakthrough(tmp_path / "a.h5", array, foff=None)
     file = torchpulsar.open(tmp_path / "a.h5")
-    assert file.frequencies == []
+    assert len(file.frequencies) == 0
     with pytest.raises(ValueError, match="does not say which frequencies"):
         file.channels(4, 6)
 

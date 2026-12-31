@@ -1,9 +1,11 @@
+import pickle
+
 import baseband.data as samples
 import numpy as np
 import pytest
 
 import torchpulsar
-from files import dada, guppi, numbers, pack, same, vdif, windows
+from files import dada, guppi, mark4, mark5b, numbers, pack, same, vdif, windows
 
 TWO_BITS = np.array([3.335875, 1, -1, -3.335875], "f4")
 LEVELS = {
@@ -176,6 +178,130 @@ def test_frames_of_vdif_that_were_lost_or_late():
         file[700 * 64]
 
 
+def check_scaled(file, scaled, count=40):
+    """Random windows of a file of which some samples are lost."""
+    same(file.read(scaled=True), scaled)
+    random = np.random.default_rng(6)
+    for _ in range(count):
+        index = []
+        for length in scaled.shape:
+            start, stop = sorted(random.integers(0, length + 1, 2).tolist())
+            step = slice(start, stop, int(random.choice([1, 1, 2, 5, 70001])))
+            index.append(step if random.random() < 0.8 else int(random.integers(length)))
+        same(file.read(tuple(index), scaled=True), scaled[tuple(index)])
+    starts = random.integers(0, len(scaled) - 700, 9).tolist()
+    same(file.crops(starts, (700,), scaled=True), np.stack([scaled[t : t + 700] for t in starts]))
+
+
+@pytest.mark.parametrize("bits, channels", [(1, 1), (1, 32), (2, 1), (2, 4), (2, 16)])
+def test_mark5b(tmp_path, bits, channels):
+    samples = 80000 // (channels * bits)
+    array = numbers((samples * 9, 1, channels), bits)
+    # The date goes from the day 999 to 0, and the file begins within a frame.
+    data = mark5b(array, bits, 4, date=(999, 86399), before=b"\xed\xde\xad\xab" * 700 + b"x")
+    (tmp_path / "a.m5b").write_bytes(data)
+    file = torchpulsar.open(tmp_path / "a.m5b", channels=channels, bits=bits, near=58700)
+    assert (file.format, file.shape, file.bits, file.gaps()) == ("mark5b", array.shape, bits, [])
+    assert file.step == pytest.approx(1 / (4 * samples)) and file.start == (58999, 86399.0)
+    assert file.header["jday"] == 999 and file.header["seconds"] == 86399
+    levels = LEVELS[2][[0, 2, 1, 3]] if bits == 2 else LEVELS[1][::-1]
+    check(file, array, levels[array], 10)
+    again = pickle.loads(pickle.dumps(file))
+    assert again.start == file.start and again.shape == file.shape
+    # Without a date, nobody knows the thousands of days.
+    assert torchpulsar.open(tmp_path / "a.m5b", channels=channels, bits=bits).start is None
+
+
+def test_frames_of_mark5b_that_were_lost():
+    array = numbers((5000 * 60, 1, 8), 2)
+    file = torchpulsar.open(mark5b(array, 2, 25, lost=(3, 4, 40), invalid=(20,)), channels=8, near=57000)
+    assert file.gaps() == [(15000, 25000), (100000, 105000), (200000, 205000)]
+    scaled = LEVELS[2][[0, 2, 1, 3]][array]
+    for start, stop in file.gaps():
+        scaled[start:stop] = 0
+    check_scaled(file, scaled)
+    # Two files are one recording. The first one is too short to know how long a sample is.
+    data = [mark5b(array[:100000], 2, 25), mark5b(array[100000:], 2, 25, first=20)]
+    file = torchpulsar.open(data[::-1], channels=8, step=8e-6, near=57000)
+    same(file[:], array)
+    assert file.start == (56821, 86399.0) and torchpulsar.open(data, channels=8, step=8e-6).start is None
+
+
+@pytest.mark.parametrize("tracks", [16, 32, 64])
+@pytest.mark.parametrize("fan", [1, 2, 4])
+@pytest.mark.parametrize("bits", [1, 2])
+def test_mark4(tmp_path, tracks, fan, bits):
+    channels = tracks // fan // bits
+    if channels > 32:
+        pytest.skip("a header has 16 converters with two sidebands")
+    array = numbers((20000 * fan * 3, 1, channels), bits)
+    for order in (None, np.random.default_rng(7).permutation(tracks)):
+        if order is not None and tracks == 16:
+            continue
+        data = mark4(array, tracks, fan, bits, order=order, noise=1)
+        (tmp_path / "a.m4").write_bytes(data[-12345:] + data + data[:10000])
+        file = torchpulsar.open(tmp_path / "a.m4", near=55000)
+        assert (file.format, file.shape, file.bits) == ("mark4", array.shape, bits)
+        assert file.step == pytest.approx(1 / (400 * 20000 * fan)) and file.start == (55196, 86399.0)
+        assert file.header["fanout"] == fan and file.header["ntrack"] == tracks
+        assert file.header["converters"].split()[:2] == ["0U", "0L"][:channels]
+        scaled = LEVELS[2][array] if bits == 2 else LEVELS[1][::-1][array]
+        scaled = scaled.reshape(3, -1, 1, channels).copy()
+        # The headers are in the place of these.
+        scaled[:, : 160 * fan] = 0
+        scaled = scaled.reshape(array.shape)
+        assert file.gaps() == [(i * 20000 * fan, i * 20000 * fan + 160 * fan) for i in range(3)]
+        check_scaled(file, scaled, 20)
+        same(file[160 * fan : 20000 * fan], array[160 * fan : 20000 * fan])
+        with pytest.raises(NotImplementedError, match="lost"):
+            file[:20000]
+
+
+def test_frames_of_mark4_that_were_lost():
+    array = numbers((80000 * 9, 1, 2), 2)
+    # A second of the new year begins within it, and a new decade.
+    data = mark4(array, 16, 4, 2, lost=(2, 6), invalid=(4,), date=(9, 365, 86399.9875))
+    file = torchpulsar.open(data, near=58700)
+    assert file.start == (58848, pytest.approx(86399.9875)) and len(file) == len(array)
+    scaled = LEVELS[2][array].reshape(9, -1, 1, 2)
+    scaled[:, :640] = scaled[[2, 4, 6]] = 0
+    assert file.gaps()[2:4] == [(160000, 240640), (320000, 400640)]
+    check_scaled(file, scaled.reshape(array.shape))
+    assert torchpulsar.open(data).start is None
+
+
+def test_what_a_file_does_not_say_itself():
+    array = numbers((40000, 1, 1), 2)
+    data = mark5b(array, 2, 8)
+    with pytest.raises(ValueError, match="channels="):
+        torchpulsar.open(data)
+    for wrong in ({"channels": 3}, {"channels": 64}, {"channels": 1, "bits": 4}, {"channels": 0}):
+        with pytest.raises(ValueError, match="cannot have"):
+            torchpulsar.open(data, **wrong)
+    # One frame is much less than a second.
+    assert torchpulsar.open(data, channels=1).step is None
+    assert torchpulsar.open(data, channels=1, step=1e-6).step == 1e-6
+    for step in (1.1e-6, 1.0, 0.0, -1e-6, float("nan")):
+        with pytest.raises(ValueError, match="whole number of frames"):
+            torchpulsar.open(data, channels=1, step=step)
+    with pytest.raises(ValueError, match="near"):
+        torchpulsar.open(data, channels=1, near=2014.5e7)
+    # What a file says itself is true.
+    data = vdif(numbers((640, 1, 4, 1), 2), 2, 64, 5)
+    assert torchpulsar.open(data, channels=4, bits=2, step=1 / 320, near=59000).start == (58849, 100.0)
+    for wrong in ({"channels": 2}, {"bits": 1}):
+        with pytest.raises(ValueError, match="the file has"):
+            torchpulsar.open(data, **wrong)
+
+
+def test_mark5b_in_vdif():
+    """These frames have other levels than others of VDIF."""
+    array = numbers((5000 * 6, 1, 8, 1), 2)
+    file = torchpulsar.open(vdif(array, 2, 5000, 2, edv=0xAB))
+    same(file.read(scaled=True), LEVELS[2][[0, 2, 1, 3]][array[..., 0]])
+    assert file.step == 1e-4
+
+
 def test_frames_of_vdif_that_come_twice():
     array = numbers((64 * 50, 2, 1, 1), 2)
     size = 32 + 64 // 4
@@ -221,7 +347,7 @@ def test_what_is_refused():
         torchpulsar.open(dada(numbers((8, 2, 4, 1), 8), 8, "FTP"))
 
 
-@pytest.mark.parametrize("kind", ["guppi", "dada", "vdif"])
+@pytest.mark.parametrize("kind", ["guppi", "dada", "vdif", "mark5b", "mark4"])
 def test_damaged_files_raise_errors(kind):
     """Whatever the bytes are, there are numbers or an error, and no panic and no endless memory."""
     voltage = voltages((512, 2, 4, 2), 8)
@@ -229,6 +355,8 @@ def test_damaged_files_raise_errors(kind):
         "guppi": guppi(voltage, 8, 64, overlap=0),
         "dada": dada(voltage, 8),
         "vdif": vdif(numbers((640, 2, 4, 2), 2), 2, 64, 5),
+        "mark5b": mark5b(numbers((10000, 1, 16), 2), 2, 2),
+        "mark4": mark4(numbers((80000, 1, 4), 2), 16, 2, 2),
     }[kind]
     random = np.random.default_rng(4)
     outcomes = set()
@@ -240,15 +368,35 @@ def test_damaged_files_raise_errors(kind):
         if random.random() < 0.2:
             del data[random.integers(len(data)) :]
         try:
-            file = torchpulsar.open(bytes(data), "numpy")
+            file = torchpulsar.open(bytes(data), "numpy", channels=16 if kind == "mark5b" else None)
             file.gaps()
-            for index in (0, -1, slice(0, 3), slice(-3, None)):
+            for index in (0, -1, slice(0, 3), slice(-3, None), slice(0, None, 5003)):
                 file.read(index, scaled=True)
             outcomes.add("numbers")
         except (OSError, ValueError, NotImplementedError, IndexError, MemoryError) as error:
             assert "panic" not in str(error)
             outcomes.add(type(error).__name__)
     assert "numbers" in outcomes and "OSError" in outcomes
+
+
+@pytest.mark.parametrize(
+    "name", ["MARK4", "MARK4_16TRACK", "MARK4_32TRACK", "MARK4_32TRACK_FANOUT2", "MARK4_64TRACK_FANOUT2_FT", "MARK5B"]
+)
+def test_the_marks_of_baseband(name):
+    from astropy import units
+    from astropy.time import Time
+    from baseband import mark4, mark5b
+
+    path = getattr(samples, f"SAMPLE_{name}")
+    near = Time("2014-06-13") if name == "MARK5B" else Time("2015-01-01")
+    more = {"nchan": 8, "sample_rate": 32 * units.MHz} if name == "MARK5B" else {}
+    with (mark5b if more else mark4).open(path, "rs", squeeze=False, ref_time=near, **more) as other:
+        wanted, start, rate = other.read(), other.start_time, other.sample_rate.to_value(units.Hz)
+    file = torchpulsar.open(path, near=near.mjd, **({"channels": 8, "step": 1 / rate} if more else {}))
+    same(file.read(scaled=True)[:, 0], wanted.reshape(len(file), -1))
+    day, seconds = file.start
+    assert day == int(start.mjd) and seconds == pytest.approx((start.mjd - day) * 86400, abs=2e-6)
+    assert file.step == pytest.approx(1 / rate)
 
 
 NAMES = ["PUPPI", "DADA", "MEERKAT_DADA", "VDIF", "MWA_VDIF", "AROCHIME_VDIF", "BPS1_VDIF"]

@@ -62,6 +62,87 @@ def test_folded(tmp_path, bits):
         same(file.read(index, scaled=True), changed[index].astype("f4"))
 
 
+def test_searches_of_older_files(tmp_path):
+    # These have another name for a search, the other sign of the offset, and a column of bits.
+    array = numbers((4 * 64, 1, 32), 2)
+    scales, offsets, _ = psrfits(tmp_path / "a.sf", array, 2, 4, mode="SRCH", zero=-1.5)
+    old = (tmp_path / "a.sf").read_bytes()
+    assert old.count(b"'512B    '") == 1
+    for data in (old, old.replace(b"'512B    '", b"'4096X   '")):
+        file = torchpulsar.open(data)
+        assert file.shape == array.shape and file.step == 1e-3
+        row = np.arange(len(array)) // 64
+        wanted = (array.astype("f8") - 1.5) * scales[row][:, None] + offsets[row][:, None]
+        for index in windows(file, array, 10):
+            same(file.read(index, scaled=True), wanted[index].astype("f4"))
+
+
+#: From an archive of the Long Wavelength Array, but with fewer samples.
+INF = """ Data file name without suffix          =  drx_60319_DM9.183020_topo
+ Telescope used                         =  LWA
+ Instrument used                        =  DRX
+ Object being observed                  =  B1112+50
+ J2000 Right Ascension (hh:mm:ss.ssss)  =  11:15:38.4000
+ J2000 Declination     (dd:mm:ss.ssss)  =  50:30:12.3000
+ Data observed by                       =  a = b
+ Epoch of observation (MJD)             =  60319.444186337293104
+ Barycentered?           (1 yes, 0 no)  =  0
+ Number of bins in the time series      =  1000
+ Width of each time series bin (sec)    =  5.22448979591837e-05
+ Any breaks in the data? (1 yes, 0 no)  =  1
+ On/Off bin pair #  1                   =  0          , 899
+ On/Off bin pair #  2                   =  999        , 999
+ Type of observation (EM band)          =  Radio
+ Beam diameter (arcsec)                 =  0
+ Dispersion measure (cm-3 pc)           =  9.18302
+ Central freq of low channel (Mhz)      =  25.2999999745
+ Total bandwidth (Mhz)                  =  19.6
+ Number of channels                     =  1024
+ Channel bandwidth (Mhz)                =  0.019140625
+ Data analyzed by                       =  pulsar
+ Any additional notes:
+    2 polns were summed.  Samples have 8 bits.
+"""
+
+
+def test_time_series_of_presto(tmp_path):
+    fsspec = pytest.importorskip("fsspec")
+    array = np.random.default_rng(1).normal(size=(1000, 1, 1)).astype("f4")
+    (tmp_path / "a.dat").write_bytes(array.tobytes())
+    (tmp_path / "a.inf").write_text(INF)
+    file = torchpulsar.open(tmp_path / "a.dat")
+    for _ in windows(file, array):
+        pass
+    assert (file.bits, file.dtype, file.step) == (32, "float32", 5.22448979591837e-05)
+    assert file.start[0] == 60319 and file.start[1] == pytest.approx(38377.6995421, abs=1e-7)
+    assert file.frequencies == pytest.approx([25.2999999745 + 511.5 * 0.019140625])
+    assert file.header["onoff"] == "0          , 899; 999        , 999" and file.header["DM"] == 9.18302
+    assert file.header["RA"] == "11:15:38.4000" and file.header["numchan"] == 1024
+    assert file.header["notes"] == "2 polns were summed.  Samples have 8 bits."
+    same(pickle.loads(pickle.dumps(file))[5:9], array[5:9])
+    memory = fsspec.filesystem("memory")
+    for name in ("a.dat", "a.inf"):
+        memory.pipe(f"/{name}", (tmp_path / name).read_bytes())
+    for name in ("a.dat", "a.inf"):
+        same(torchpulsar.open(f"memory://{name}")[7:900], array[7:900])
+    # The first bytes of the numbers say nothing, whatever they look like.
+    (tmp_path / "a.dat").write_bytes(b"SIMPLE  =   " + array[3:].tobytes())
+    same(torchpulsar.open(tmp_path / "a.dat")[3:], array[3:])
+    # Another format can have the same ending.
+    (tmp_path / "b.dat").write_bytes(filterbank(numbers((10, 1, 16), 8), 8))
+    assert torchpulsar.open(tmp_path / "b.dat").shape == (10, 1, 16)
+    (tmp_path / "b.inf").write_text("something else")
+    assert torchpulsar.open(tmp_path / "b.dat").shape == (10, 1, 16)
+    with pytest.raises(OSError, match="no header of PRESTO"):
+        torchpulsar.open(tmp_path / "b.inf")
+    (tmp_path / "a.inf").unlink()
+    with pytest.raises(FileNotFoundError):
+        torchpulsar.open(tmp_path / "a.inf")
+    (tmp_path / "a.dat").write_bytes(array.tobytes())
+    with pytest.raises(OSError, match=".inf beside its .dat"):
+        torchpulsar.open(tmp_path / "a.dat")
+
+
 def test_a_long_recording(tmp_path):
     array = numbers((200_000, 1, 512), 2)
     (tmp_path / "a.fil").write_bytes(filterbank(array, 2))

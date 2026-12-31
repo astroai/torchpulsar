@@ -1,11 +1,12 @@
 //! Where the numbers of a file are, and what they mean.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use bolide_base::{DType, Error, Result, Source};
 
-use crate::formats::vdif::Frames;
-use crate::formats::{dada, guppi, psrfits, sigproc, vdif};
+use crate::formats::{dada, guppi, mark4, mark5b, presto, psrfits, sigproc, vdif};
+use crate::frames::Frames;
 use crate::header::{Header, Moment, damaged};
 
 /// A column of the table SUBINT.
@@ -85,7 +86,7 @@ pub enum Blocks {
     Even { at: u64, apart: u64, samples: u64, count: u64 },
     /// Blocks in the order of their samples. What would be between two of them was lost.
     Listed(Vec<Place>),
-    /// Frames of VDIF, each with a header that says which one it is.
+    /// Frames of VDIF, Mark 5B or Mark 4, each with a header that says which one it is.
     Frames(Frames),
     /// The chunks of a dataset in HDF5, with so many samples each. Only torchhdf5 knows where they are.
     Chunks { samples: u64 },
@@ -221,7 +222,10 @@ pub enum Format {
     Guppi,
     Dada,
     Vdif,
+    Mark5b,
+    Mark4,
     Hdf5,
+    Presto,
 }
 
 impl Format {
@@ -232,7 +236,10 @@ impl Format {
             Format::Guppi => "guppi",
             Format::Dada => "dada",
             Format::Vdif => "vdif",
+            Format::Mark5b => "mark5b",
+            Format::Mark4 => "mark4",
             Format::Hdf5 => "hdf5",
+            Format::Presto => "presto",
         }
     }
 
@@ -244,9 +251,45 @@ impl Format {
             "guppi" | "raw" => Format::Guppi,
             "dada" => Format::Dada,
             "vdif" => Format::Vdif,
+            "mark5b" | "m5b" => Format::Mark5b,
+            "mark4" | "m4" => Format::Mark4,
             "hdf5" | "h5" => Format::Hdf5,
+            "presto" | "dat" => Format::Presto,
             _ => return None,
         })
+    }
+}
+
+/// What somebody knows about a file. Some formats do not say everything in their headers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hints {
+    pub channels: Option<u64>,
+    pub bits: Option<u64>,
+    /// Seconds from one sample to the next.
+    pub step: Option<f64>,
+    /// A modified Julian date that is not far from the recording.
+    pub day: Option<f64>,
+    /// The file is a time series of PRESTO, and this is from the other file, which has its header.
+    pub series: Option<Arc<presto::Series>>,
+}
+
+impl Hints {
+    /// An error if the file says something else.
+    pub fn check(&self, layout: &Layout) -> Result<()> {
+        let wrong = |name: &str, given: String, found: String| {
+            Err(Error::Argument(format!("the file has {name}={found}, and not {given}")))
+        };
+        for (name, given, found) in [("channels", self.channels, layout.shape[2]), ("bits", self.bits, layout.bits)] {
+            if let Some(given) = given.filter(|given| *given != found) {
+                return wrong(name, given.to_string(), found.to_string());
+            }
+        }
+        match (self.step, layout.step) {
+            (Some(given), Some(found)) if (given - found).abs() <= 1e-6 * found => Ok(()),
+            (Some(given), Some(found)) => wrong("step", given.to_string(), found.to_string()),
+            (Some(_), None) => Err(Error::Argument("this file has no samples of the same length".into())),
+            (None, _) => Ok(()),
+        }
     }
 }
 
@@ -281,8 +324,10 @@ pub struct Layout {
 
 impl Layout {
     /// Of a file that is not HDF5. [`Open`](crate::read::Open) knows those too.
-    pub fn of(file: &dyn Source, head: &[u8]) -> Result<Layout> {
-        let layout = if head.starts_with(b"SIMPLE  =") {
+    pub fn of(file: &dyn Source, head: &[u8], hints: &Hints) -> Result<Layout> {
+        let layout = if let Some(series) = &hints.series {
+            presto::layout(file, series)
+        } else if head.starts_with(b"SIMPLE  =") {
             psrfits::layout(file)
         } else if head.get(4..).is_some_and(|head| head.starts_with(b"HEADER_START")) {
             sigproc::layout(file)
@@ -291,11 +336,15 @@ impl Layout {
         } else if guppi::is_one(head) {
             guppi::layout(file)
         } else if vdif::is_one(file, head)? {
-            vdif::layout(file)
+            vdif::layout(file, hints)
+        } else if let Some(at) = mark5b::find(file)? {
+            mark5b::layout(file, at, hints)
+        } else if let Some((at, tracks)) = mark4::find(file)? {
+            mark4::layout(file, at, tracks, hints)
         } else {
             return Err(Error::File(
-                "this is no file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF or HDF5 that anybody could know by its first \
-                 bytes"
+                "this is no file of SIGPROC, PSRFITS, GUPPI, DADA, VDIF, Mark 5B, Mark 4 or HDF5 that anybody could \
+                 know by its first bytes. A time series of PRESTO has its .inf beside its .dat"
                     .into(),
             ));
         }?;

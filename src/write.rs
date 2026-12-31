@@ -8,7 +8,7 @@ use bolide_base::publish::Draft;
 use bolide_base::{DType, Error, Result, pool};
 use bolide_gather::{Block, Encoding, scatter, swap};
 
-use crate::formats::{dada, guppi, hdf5, psrfits, sigproc};
+use crate::formats::{dada, guppi, hdf5, presto, psrfits, sigproc, vdif};
 use crate::header::{Moment, Value, unsupported};
 use crate::layout::{Format, Frequencies};
 
@@ -75,7 +75,7 @@ impl New {
     /// Whether files of this format can have such numbers.
     pub fn has(&self) -> bool {
         match (self.format, self.dtype, self.bits) {
-            (Format::Sigproc, DType::UInt8, 1 | 2 | 4 | 8)
+            (Format::Sigproc | Format::Vdif, DType::UInt8, 1 | 2 | 4 | 8)
             | (Format::Sigproc, DType::Int8, 8)
             | (Format::Sigproc, DType::UInt16 | DType::Int16, 16)
             | (Format::Psrfits, DType::UInt8, 1 | 2 | 4 | 8)
@@ -84,7 +84,8 @@ impl New {
             | (Format::Dada, DType::Int8, 8) => true,
             (Format::Guppi, DType::UInt8, 2) | (Format::Guppi, DType::Int8, 4 | 8) => self.parts == 2,
             (Format::Guppi, DType::Int16, 16) => self.parts == 2,
-            (Format::Sigproc | Format::Psrfits | Format::Dada | Format::Hdf5, DType::Float32, 32) => true,
+            (Format::Sigproc | Format::Psrfits | Format::Dada | Format::Hdf5, DType::Float32, 32)
+            | (Format::Presto, DType::Float32, 32) => true,
             (Format::Hdf5, DType::UInt8 | DType::Int8, 8) | (Format::Hdf5, DType::UInt16 | DType::Int16, 16) => true,
             _ => false,
         }
@@ -111,10 +112,12 @@ impl New {
         if sample.is_none_or(|bits| bits == 0 || bits > 1 << 40) {
             return wrong("there are no channels, or too many".into());
         }
-        if !(self.sample() * self.bits).is_multiple_of(8) {
+        if self.format != Format::Vdif && !(self.sample() * self.bits).is_multiple_of(8) {
             return unsupported("a sample has to end with a whole byte");
         }
-        if let Some(count) = self.frequencies.count().filter(|count| *count != self.channels) {
+        // A time series of PRESTO has those that were added up.
+        let count = self.frequencies.count().filter(|_| self.format != Format::Presto);
+        if let Some(count) = count.filter(|count| *count != self.channels) {
             return wrong(format!("there are {count} frequencies for {} channels", self.channels));
         }
         if !self.frequencies.are_finite() || !(self.step > 0.0 && self.step.is_finite()) {
@@ -123,7 +126,11 @@ impl New {
         if self.block == 0 || self.bytes(1).checked_mul(self.block).is_none_or(|bytes| bytes > 1 << 40) {
             return wrong(format!("a block cannot have {} samples", self.block));
         }
-        Ok(())
+        match self.format {
+            Format::Vdif => vdif::check(self),
+            Format::Presto => presto::check(self),
+            _ => Ok(()),
+        }
     }
 
     /// How many samples are best in a block, if somebody writes so many at once. All blocks are complete then, unless
@@ -131,6 +138,9 @@ impl New {
     pub fn best_block(&self, samples: u64) -> u64 {
         if self.format == Format::Hdf5 {
             return hdf5::best_block(self);
+        }
+        if self.format == Format::Vdif {
+            return vdif::best_block(self, samples);
         }
         // Programs read and write one of them at a time.
         let (bytes, most) = if self.format == Format::Guppi { (1 << 25, u64::MAX) } else { (1 << 22, 8192) };
@@ -145,7 +155,7 @@ impl New {
     }
 
     fn has_blocks(&self) -> bool {
-        matches!(self.format, Format::Psrfits | Format::Guppi)
+        matches!(self.format, Format::Psrfits | Format::Guppi | Format::Vdif)
     }
 
     /// What is in front of the first block, for so many samples in all.
@@ -153,9 +163,12 @@ impl New {
         match self.format {
             Format::Sigproc => sigproc::header_for(self),
             Format::Psrfits => psrfits::header_for(self, samples),
-            Format::Guppi => Ok(vec![]),
+            // Each of their blocks has one of its own.
+            Format::Guppi | Format::Vdif => Ok(vec![]),
             Format::Dada => dada::header_for(self, samples),
-            Format::Vdif => unsupported("nobody has taught us yet to write VDIF"),
+            Format::Mark5b | Format::Mark4 => unsupported(format!("nothing here writes {}", self.format.name())),
+            // It is in a file of its own.
+            Format::Presto => Ok(vec![]),
             Format::Hdf5 => unreachable!("torchhdf5 writes these"),
         }
     }
@@ -168,9 +181,10 @@ impl New {
         let [polarizations, channels, parts] = [self.polarizations, self.channels, self.parts];
         // So many numbers are between two neighbours on each axis in the file, if that is not as in tensors.
         let strides = match self.format {
-            Format::Sigproc | Format::Psrfits | Format::Vdif | Format::Hdf5 => None,
+            Format::Sigproc | Format::Psrfits | Format::Mark5b | Format::Mark4 | Format::Hdf5 | Format::Presto => None,
             Format::Dada => Some([self.sample(), parts, polarizations * parts]),
             Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
+            Format::Vdif => Some([channels * parts, channels * parts * samples, parts]),
         };
         let first = out.len();
         let mut turned = vec![];
@@ -195,7 +209,8 @@ impl New {
             out.extend_from_slice(numbers);
         }
         if self.bits < 8 {
-            return pack(numbers, self.bits, self.dtype == DType::Int8, self.format != Format::Sigproc, out);
+            let is_big = !matches!(self.format, Format::Sigproc | Format::Vdif);
+            return pack(numbers, self.bits, self.dtype == DType::Int8, is_big, out);
         }
         swap(&mut out[first..], swapped);
         Ok(())
@@ -245,7 +260,12 @@ pub struct Factors {
 
 /// Where the numbers go.
 enum Sink {
-    Plain { draft: Draft, file: fs::File },
+    Plain {
+        draft: Draft,
+        file: fs::File,
+        /// For PRESTO, the file with the header.
+        other: Option<(Draft, fs::File)>,
+    },
     Hdf5(torchhdf5::Writer),
 }
 
@@ -271,7 +291,10 @@ impl Writer {
             let header = new.header(0)?;
             let (draft, mut file) = Draft::new(path, replaces, ".torchpulsar").map_err(failed)?;
             file.write_all(&header).map_err(failed)?;
-            Sink::Plain { draft, file }
+            let other = (new.format == Format::Presto).then(|| path.with_extension("inf"));
+            let other =
+                other.map(|path| Draft::new(&path, replaces, ".torchpulsar").map_err(|error| Error::io(&path, &error)));
+            Sink::Plain { draft, file, other: other.transpose()? }
         };
         Ok(Writer { path: path.into(), sink, new, samples: 0, blocks: 0, pending: vec![], factors: Factors::default() })
     }
@@ -321,7 +344,7 @@ impl Writer {
         match &mut self.sink {
             Sink::Hdf5(_) if numbers.is_empty() => return Ok(()),
             Sink::Hdf5(file) => return hdf5::append(file, &self.new, numbers),
-            Sink::Plain { file, .. } if self.new.format == Format::Sigproc && is_same => {
+            Sink::Plain { file, .. } if matches!(self.new.format, Format::Sigproc | Format::Presto) && is_same => {
                 return file.write_all(numbers).map_err(|error| Error::io(&self.path, &error));
             }
             Sink::Plain { .. } => (),
@@ -362,6 +385,12 @@ impl Writer {
             match new.format {
                 Format::Psrfits => psrfits::row_for(new, factors, first + i as u64, &mut out),
                 Format::Guppi => out = guppi::header_for(new, first + i as u64)?,
+                Format::Vdif => {
+                    let mut encoded = vec![];
+                    new.encode(numbers, samples, &mut encoded)?;
+                    vdif::frames_for(new, first + i as u64, &encoded, &mut out)?;
+                    return Ok(out);
+                }
                 _ => (),
             }
             new.encode(numbers, samples, &mut out)?;
@@ -382,9 +411,9 @@ impl Writer {
         }
         if !self.pending.is_empty() {
             let sample = self.new.sample() as usize * self.new.dtype.size();
-            if self.new.format == Format::Guppi {
+            if matches!(self.new.format, Format::Guppi | Format::Vdif) {
                 return Err(Error::Argument(format!(
-                    "the last block has only {} of {} samples, and a raw file has no way to say so",
+                    "the last block has only {} of {} samples, and such a file has no way to say so",
                     self.pending.len() / sample,
                     self.new.block
                 )));
@@ -394,10 +423,15 @@ impl Writer {
             pending.resize(sample * self.new.block as usize, 0);
             self.blocks(&[&pending])?;
         }
-        let (draft, mut file) = match self.sink {
+        let (draft, mut file, other) = match self.sink {
             Sink::Hdf5(file) => return hdf5::finish(file, &self.new),
-            Sink::Plain { draft, file } => (draft, file),
+            Sink::Plain { draft, file, other } => (draft, file, other),
         };
+        if let Some((draft, mut file)) = other {
+            let lines = presto::header_for(&self.new, &self.path, self.samples)?;
+            let done = file.write_all(&lines).and_then(|()| draft.publish(file, false));
+            done.map_err(|error| Error::io(&self.path.with_extension("inf"), &error))?;
+        }
         let header = self.new.header(self.samples)?;
         let mut end = vec![];
         if self.new.format == Format::Psrfits {

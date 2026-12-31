@@ -191,3 +191,62 @@ def vdif(
     if order is not None:
         frames = [frames[i] for i in order(len(frames))]
     return b"".join(frames)
+
+
+def coded(number, digits):
+    """Each digit in four bits."""
+    return int(str(number).zfill(digits)[-digits:], 16)
+
+
+def mark5b(array, bits, rate, *, first=0, lost=(), invalid=(), date=(821, 86399), before=b""):
+    """Codes of (samples, 1, channels) as a Mark 5B recorder writes them, with so many frames in a second."""
+    payload = np.frombuffer(pack(array, bits, "little"), "u1").reshape(-1, 10000)
+    data = before
+    for i, numbers in enumerate(payload):
+        number = first + i
+        day, second = date[0] + (date[1] + number // rate) // 86400, (date[1] + number // rate) % 86400
+        words = [0xABADDEED, 0xBEAD << 16 | number % rate, coded(day, 3) << 20 | coded(second, 5)]
+        words += [coded(number % rate * 10000 // rate, 4) << 16]
+        if i not in lost:
+            data += struct.pack("<4I", *words) + (b"\x44\x33\x22\x11" * 2500 if i in invalid else numbers.tobytes())
+    return data
+
+
+def mark4(array, tracks, fan, bits, *, rate=400, lost=(), invalid=(), noise=0, order=None, date=(9, 365, 86399.0)):
+    """Codes of (samples, 1, channels), with a bit of each track at a time. The channels are in the order of the first
+    track that each one has."""
+    each = 1 if tracks == 16 else 2
+    # The tracks of channels, by sample and bit. Neighbours belong to different channels.
+    places = np.arange(tracks).reshape(-1, 32 if tracks == 64 else tracks)
+    places = places.reshape(len(places), -1, bits, fan, each).transpose(0, 4, 1, 3, 2).reshape(-1, fan, bits)
+    if order is not None:
+        places = order[places]
+        places = places[sorted(range(len(places)), key=lambda i: (lambda t: (t // 32, t % 2, t))(places[i, 0, 0]))]
+    channels = len(places)
+    assert array.shape[2] == channels and tracks == channels * bits * fan
+    whole = array.reshape(-1, 20000, fan, channels)
+    data = b""
+    for i, numbers in enumerate(whole):
+        on = np.zeros((20000, tracks), "u1")
+        head = np.zeros((5, tracks), "u4")
+        year, day, seconds = date
+        seconds += i / rate
+        year, day, seconds = (year, day, seconds) if seconds < 86400 else ((year + 1) % 10, 1, seconds - 86400)
+        steps = round(seconds % 1 * 800)
+        head[2] = 0xFFFFFFFF
+        head[3] = year << 28 | coded(day, 3) << 16 | coded(int(seconds) // 3600, 2) << 8
+        head[3] |= coded(int(seconds) // 60 % 60, 2)
+        head[4] = coded(int(seconds) % 60, 2) << 24 | coded(steps * 5 // 4, 3) << 12
+        for (channel, sample, bit), track in np.ndenumerate(places):
+            on[:, track] = numbers[:, sample, channel] >> (bits - 1 - bit) & 1
+            head[1, track] = sample << 22 | (bit == 1) << 21 | (channel % 2) << 20 | (channel // 2 % 16) << 16 | 0x6C
+        if i in invalid:
+            head[1, 3] |= 1 << 12
+        on[:160] = (head[:, None] >> np.arange(31, -1, -1)[None, :, None] & 1).reshape(160, tracks)
+        if i and noise:
+            # Tapes have wrong bits, also in the headers, but not many at the same time.
+            random = np.random.default_rng(i)
+            on[np.arange(96, 156), random.integers(0, tracks, 60)] ^= 1
+        if i not in lost:
+            data += np.packbits(on, axis=1, bitorder="little").tobytes()
+    return data

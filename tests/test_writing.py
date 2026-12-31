@@ -64,6 +64,66 @@ def test_what_was_written_is_read_again(tmp_path, ending, bits, signed, parts, s
     assert sorted(path.name for path in tmp_path.iterdir()) == [f"{name}.{ending}" for name in "abc"]
 
 
+@pytest.mark.parametrize("bits", [1, 2, 4, 8])
+@pytest.mark.parametrize("parts", [1, 2])
+@pytest.mark.parametrize("shape", [(1, 1), (2, 8), (3, 1)])
+def test_vdif(tmp_path, bits, parts, shape):
+    """Its frames have to begin with each second, and with the first sample."""
+    array = numbers((80000, *shape, parts), bits)
+    array = array if parts == 2 else array[..., 0]
+    known = {"step": 1 / 64000, "start": (59214, 86399.5), "bits": bits}
+    path = tmp_path / "a.vdif"
+    torchpulsar.write(path, array, header={"station": "GB"}, **known)
+    with torchpulsar.create(tmp_path / "b.vdif", block=640, header={"station": 7}, **known) as writer:
+        for start, stop in [(0, 1), (1, 639), (639, 5000), (5000, 80000)]:
+            writer.write(array[start:stop])
+    for name, block in (("a", None), ("b", 640)):
+        file = torchpulsar.open(tmp_path / f"{name}.vdif")
+        same(file[...], array)
+        assert (file.bits, file.start, file.gaps()) == (bits, (59214, 86399.5), [])
+        assert file.step == pytest.approx(1 / 64000) and file.header["station"] == ("GB" if name == "a" else 7)
+        frame = file.header["frame_length"] - 32
+        assert frame * 8 // bits // shape[1] // parts == block if block else frame <= 8192
+    file = torchpulsar.open(path)
+    torchpulsar.write(tmp_path / "c.vdif", file[...], like=file)
+    assert (tmp_path / "c.vdif").read_bytes() == path.read_bytes()
+    from baseband import vdif
+
+    with vdif.open(path, "rs", squeeze=False) as other:
+        assert np.array_equal(other.read(), file.read(scaled=True).numpy())
+        assert other.start_time.mjd == pytest.approx(59214 + 86399.5 / 86400, abs=1e-10)
+        assert other.sample_rate.to_value("Hz") == 64000
+
+
+def test_vdif_without_a_known_width(tmp_path):
+    """Nobody can say 15625 samples in kHz, so the frames of the first second tell."""
+    array = numbers((40000, 1, 8), 8)
+    torchpulsar.write(tmp_path / "a.vdif", array, step=64e-6, start=(58849, 0.0))
+    file = torchpulsar.open(tmp_path / "a.vdif")
+    assert file.step == 64e-6 and file.header["edv"] == 0 and file.start == (58849, 0.0)
+    same(file[...], array)
+    for more, text in [
+        ({"start": None}, "start="),
+        ({"start": (58849, 1e-5)}, "begin"),
+        ({"start": (58849, 64e-6 * 7), "block": 1250}, "begin"),
+        ({"step": 4.096e-5}, "begin"),
+        ({"bits": 4, "block": 5}, "words"),
+        ({"block": 15625 * 2}, "begin"),
+        ({"header": {"station": "ABC"}}, "station"),
+        ({"header": {"more": 1}}, "more"),
+        ({"block": 3125, "start": (58849, 0.0)}, "last block"),
+    ]:
+        with pytest.raises(ValueError, match=text):
+            torchpulsar.write(tmp_path / "b.vdif", array[:39000], **{"step": 64e-6, "start": (58849, 0.0), **more})
+    for x, more in [(array[..., :3], {}), (array, {"start": (40000, 0.0)}), (array, {"start": (70000, 0.0)})]:
+        with pytest.raises(NotImplementedError):
+            torchpulsar.write(tmp_path / "b.vdif", x, **{"step": 64e-6, "start": (58849, 0.0), **more})
+    assert [path.name for path in tmp_path.iterdir()] == ["a.vdif"]
+    # A date in a single number is less exact than a sample, but there is only one frame that can be meant.
+    torchpulsar.write(tmp_path / "b.vdif", array, step=1e-6, start=59000.25, block=8)
+    assert torchpulsar.open(tmp_path / "b.vdif").start == (59000, 21600.0)
+
+
 def test_complex_numbers(tmp_path):
     x = torch.randn(100, 2, 8, dtype=torch.complex64)
     torchpulsar.write(tmp_path / "a.dada", x, **known(8))
@@ -92,6 +152,52 @@ def test_scales_of_psrfits(tmp_path):
             writer.write(codes, scale=scale)
             writer.write(codes, scale=scale * 2)
     assert not (tmp_path / "b.sf").exists()
+
+
+def test_presto(tmp_path):
+    data = torch.randn(5000, 1, 1)
+    path, more = tmp_path / "a_DM56.70.dat", {"DM": 56.7, "object": "B0329+54", "RA": "03:32:59.4", "bary": 1}
+    channels = np.arange(1500, 1400, -0.5)
+    with torchpulsar.create(path, step=STEP, start=START, frequencies=channels, header=more) as writer:
+        for part in data.split(1000):
+            writer.write(part)
+        assert not path.exists() and not path.with_suffix(".inf").exists()
+    # Either of the two names stands for both.
+    for name in (path, str(path.with_suffix(".inf")), [path]):
+        file = torchpulsar.open(name)
+        same(file[...], data.numpy())
+        assert file.step == STEP and file.start[0] == START[0] and file.start[1] == pytest.approx(START[1], abs=1e-9)
+        assert file.frequencies.tolist() == [1450.25]
+    assert more.items() <= file.header.items() and file.header["numchan"] == 200 and file.header["lofreq"] == 1400.5
+    # From another one, or from a search.
+    torchpulsar.write(tmp_path / "b.dat", file[:100], like=file)
+    assert torchpulsar.open(tmp_path / "b.dat").header == {**file.header, "basenm": "b", "N": 100}
+    torchpulsar.write(tmp_path / "b.dat", file[:100], like=file, frequencies=channels[:50], overwrite=True)
+    other = torchpulsar.open(tmp_path / "b.dat").header
+    assert (other["numchan"], other["lofreq"], other["BW"], other["chan_width"]) == (50, 1475.5, 25, 0.5)
+    (tmp_path / "a.fil").write_bytes(filterbank(numbers((64, 1, 8), 8), 8, src_raj=-1234.5678, tstart=59000.5))
+    search = torchpulsar.open(tmp_path / "a.fil")
+    torchpulsar.write(tmp_path / "c.dat", search[:].float().mean(2, keepdim=True), like=search)
+    made = torchpulsar.open(tmp_path / "c.dat")
+    assert made.start == (59000, 43200.0) and made.frequencies == pytest.approx([search.frequencies.tolist()[3] - 0.25])
+    assert (made.header["RA"], made.header["object"]) == ("-00:12:34.5678", "J0000+0000")
+    with pytest.raises(OSError, match="exists"):
+        torchpulsar.write(path, data, step=STEP)
+
+
+def test_presto_as_sigpyproc_does(tmp_path):
+    series = pytest.importorskip("sigpyproc.timeseries")
+    data = torch.randn(1000, 1, 1)
+    torchpulsar.write(tmp_path / "a.dat", data, **known(16), header={"DM": 12.5, "RA": "01:02:03", "DEC": "-04:05:06"})
+    other = series.TimeSeries.from_dat(tmp_path / "a.dat")
+    same(other.data, data.numpy().ravel())
+    assert (other.header.tsamp, other.header.dm) == (STEP, 12.5)
+    assert other.header.tstart == pytest.approx(START[0] + START[1] / 86400, abs=1e-10)
+    (tmp_path / "other").mkdir()
+    other.to_dat(str(tmp_path / "other" / "b"))
+    file = torchpulsar.open(tmp_path / "other" / "b.dat")
+    same(file[...], data.numpy())
+    assert file.header["DM"] == 12.5 and file.start[1] == pytest.approx(START[1], abs=1e-5)
 
 
 def test_like_a_file_of_another_format(tmp_path):
@@ -150,14 +256,18 @@ def test_what_does_not_fit_is_refused(tmp_path):
         ({"start": 1e9}, x, ValueError, "Julian"),
         ({"header": {"no_such": 1}}, x, ValueError, "no_such"),
         ({"header": {"source_name": [1]}}, x, TypeError, "source_name"),
-        ({"format": "dat"}, x, ValueError, "format"),
+        ({"format": "fits2"}, x, ValueError, "format"),
         ({"subint_header": {}}, x, ValueError, "only PSRFITS"),
-        ({"format": "vdif"}, x, NotImplementedError, "VDIF"),
+        ({"format": "mark4"}, x, NotImplementedError, "mark4"),
         ({"format": "psrfits", "frequencies": None}, x, ValueError, "frequencies"),
         ({"format": "psrfits", "header": {"a": 1}}, x, ValueError, "capital"),
         ({"format": "psrfits", "header": {"TELESCOP": "é"}}, x, ValueError, "ASCII"),
         ({"format": "psrfits", "block": 0}, x, ValueError, "0 samples"),
         ({"format": "guppi"}, x, NotImplementedError, "uint8"),
+        ({"format": "presto"}, x.float(), NotImplementedError, "a single channel"),
+        ({"format": "presto"}, x[..., :1], NotImplementedError, "uint8"),
+        ({"format": "presto", "header": {"X": 1}}, x[..., :1].float(), ValueError, "X"),
+        ({"format": "presto", "header": {"object": "a=b"}}, x[..., :1].float(), ValueError, "object"),
         ({"format": "dada", "header": {"X": "a\nb"}}, x.to(torch.int8), ValueError, "DADA"),
         ({"format": "dada", "header": {"X": "a" * 5000}}, x.to(torch.int8), ValueError, "4096"),
     ]:

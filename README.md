@@ -139,4 +139,4 @@ for Linux, macOS and Windows. The crate works without Python too, see `src/lib.r
     maturin develop --release && pytest
     cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check
     ruff check . && ruff format --check .
-    python fuzz/seeds.py fuzz/corpus/file && cargo +nightly fuzz run file -- -max_len=30000 -rss_limit_mb=4000
+    python fuzz/seeds.py fuzz/corpus/file && cargo +nightly fuzz run file -- -max_len=100000 -rss_limit_mb=4000
