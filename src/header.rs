@@ -148,12 +148,12 @@ impl Moment {
     pub fn later(self, seconds: f64) -> Moment {
         let all = self.seconds + seconds;
         let days = (all / DAY).floor();
-        Moment { day: self.day + days as i64, seconds: all - days * DAY, error: self.error }
+        Moment { day: self.day.saturating_add(days as i64), seconds: all - days * DAY, error: self.error }
     }
 
     /// The seconds from another moment to this one.
     pub fn since(self, other: Moment) -> f64 {
-        (self.day - other.day) as f64 * DAY + (self.seconds - other.seconds)
+        self.day.saturating_sub(other.day) as f64 * DAY + (self.seconds - other.seconds)
     }
 
     pub fn date(self) -> f64 {
@@ -287,6 +287,8 @@ mod tests {
             assert_eq!(day_of(year, month, date), day);
             assert!((1..=12).contains(&month) && (1..=31).contains(&date));
         }
+        // A damaged file can have any number.
+        assert_eq!(Moment::of(59000, 0.0).later(1e300).day, i64::MAX);
         let moment = Moment::of(59000, 86399.5).later(1.0);
         assert_eq!(moment, Moment::of(59001, 0.5));
         assert_eq!(moment.since(Moment::of(59000, 0.5)), DAY);

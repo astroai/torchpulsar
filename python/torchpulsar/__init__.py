@@ -14,7 +14,7 @@ GUPPI, DADA and VDIF.
 PyTorch.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ._native import Array, File, Writer, create, open
@@ -31,8 +31,8 @@ def write(
     frequencies: Sequence[float] | None = None,
     start: tuple[int, float] | float | None = None,
     bits: int | None = None,
-    header: dict[str, Any] | None = None,
-    subint_header: dict[str, Any] | None = None,
+    header: Mapping[str, Any] | None = None,
+    subint_header: Mapping[str, Any] | None = None,
     block: int | None = None,
     format: str | None = None,
     overwrite: bool = False,

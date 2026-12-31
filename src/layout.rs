@@ -164,7 +164,7 @@ pub struct Layout {
 impl Layout {
     pub fn of(file: &dyn Source) -> Result<Layout> {
         let head = up_to(file, 0, 4096)?;
-        let layout = if head.starts_with(b"SIMPLE  =") {
+        let mut layout = if head.starts_with(b"SIMPLE  =") {
             psrfits::layout(file)
         } else if head.get(4..).is_some_and(|head| head.starts_with(b"HEADER_START")) {
             sigproc::layout(file)
@@ -189,6 +189,8 @@ impl Layout {
         if layout.bytes(samples.max(1)).is_none() || layout.shape.iter().any(|len| *len > 1 << 62) {
             return damaged("it has an impossible shape");
         }
+        // No recording is from another time.
+        layout.start = layout.start.filter(|start| (1..10_000_000).contains(&start.day));
         Ok(layout)
     }
 

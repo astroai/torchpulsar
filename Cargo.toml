@@ -12,7 +12,7 @@ name = "torchpulsar"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Reads pulsar and radio burst data, SIGPROC filterbank and PSRFITS, straight into the memory of tensors"
+description = "Reads and writes pulsar and radio burst data, SIGPROC, PSRFITS, GUPPI, DADA and VDIF, straight from and to the memory of tensors"
 license = "MIT"
 include = ["/src", "/README.md", "/LICENSE"]
 

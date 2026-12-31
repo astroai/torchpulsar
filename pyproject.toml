@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "torchpulsar"
 version = "0.1.0"
-description = "Reads pulsar and radio burst data, SIGPROC filterbank and PSRFITS, straight into tensors of PyTorch and JAX"
+description = "Reads and writes pulsar and radio burst data, SIGPROC, PSRFITS, GUPPI, DADA and VDIF, as tensors of PyTorch and JAX"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "LICENSE-CRATES"]
@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 remote = ["fsspec[http]"]
-test = ["astropy", "fsspec", "numpy", "pytest", "sigpyproc", "torch"]
+test = ["astropy", "baseband", "fsspec", "numpy", "pytest", "sigpyproc", "torch"]
 
 [tool.maturin]
 manifest-path = "module/Cargo.toml"

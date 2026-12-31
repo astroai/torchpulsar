@@ -14,7 +14,9 @@ use crate::layout::Format;
 
 /// A thread makes about so many bytes at a time, and so many are in memory at once.
 const PART: u64 = 1 << 20;
-const AT_ONCE: u64 = 1 << 25;
+const AT_ONCE: u64 = 1 << 27;
+/// The numbers of a tile take so many bytes.
+const TILE: u64 = 1 << 15;
 
 /// What a new file is to have.
 #[derive(Clone, Debug)]
@@ -125,7 +127,7 @@ impl New {
     /// only blocks that are much too small would be.
     pub fn best_block(&self, samples: u64) -> u64 {
         // Programs read and write one of them at a time.
-        let (bytes, most) = if self.format == Format::Guppi { (1 << 27, u64::MAX) } else { (1 << 22, 8192) };
+        let (bytes, most) = if self.format == Format::Guppi { (1 << 25, u64::MAX) } else { (1 << 22, 8192) };
         let most = (bytes / self.bytes(1).max(1)).clamp(1, most);
         let least = samples.div_ceil(most).max(1);
         match (least..=least * 16).find(|blocks| samples.is_multiple_of(*blocks)) {
@@ -163,27 +165,32 @@ impl New {
             Format::Dada => Some([self.sample(), parts, polarizations * parts]),
             Format::Guppi => Some([polarizations * parts, parts, polarizations * parts * samples]),
         };
+        let first = out.len();
         let mut turned = vec![];
-        let numbers = if let Some([time, polarization, channel]) = strides {
-            turned.resize(numbers.len(), 0);
-            let mut block = Block::run(0, 0, 0, 1);
-            block.repeat(parts as usize, 1, 1);
-            block.repeat(channels as usize, parts, channel as usize);
-            block.repeat(polarizations as usize, channels * parts, polarization as usize);
-            block.repeat(samples as usize, self.sample(), time as usize);
-            scatter(numbers, 0, &block, Encoding::Plain { size, swapped }, &mut turned)?;
-            &turned[..]
-        } else {
-            numbers
-        };
+        let mut numbers = numbers;
+        if let Some([time, polarization, channel]) = strides {
+            let to = if self.bits < 8 { &mut turned } else { &mut *out };
+            let start = to.len();
+            to.resize(start + numbers.len(), 0);
+            // Neighbours on one side are far from each other on the other one, so this goes on in tiles that a cache
+            // has room for.
+            let tile = (TILE / (self.sample() * size as u64)).max(16);
+            for sample in (0..samples).step_by(tile as usize) {
+                let mut block = Block::run(0, sample * self.sample(), (sample * time) as usize, 1);
+                block.repeat(parts as usize, 1, 1);
+                block.repeat(tile.min(samples - sample) as usize, self.sample(), time as usize);
+                block.repeat(polarizations as usize, channels * parts, polarization as usize);
+                block.repeat(channels as usize, parts, channel as usize);
+                scatter(numbers, 0, &block, Encoding::Plain { size, swapped: None }, &mut to[start..])?;
+            }
+            numbers = &turned;
+        } else if self.bits >= 8 {
+            out.extend_from_slice(numbers);
+        }
         if self.bits < 8 {
             return pack(numbers, self.bits, self.dtype == DType::Int8, self.format != Format::Sigproc, out);
         }
-        let first = out.len();
-        out.extend_from_slice(numbers);
-        if strides.is_none() {
-            swap(&mut out[first..], swapped);
-        }
+        swap(&mut out[first..], swapped);
         Ok(())
     }
 }
@@ -196,12 +203,26 @@ fn pack(numbers: &[u8], bits: u64, is_signed: bool, is_big: bool, out: &mut Vec<
     if numbers.iter().fold(0, |all, number| all | number.wrapping_add(shift)) > highest {
         return Err(Error::Argument(format!("a number does not fit into {bits} bits")));
     }
-    let count = (8 / bits) as usize;
-    let places: Vec<u64> = (0..count as u64).map(|i| if is_big { 8 - bits - i * bits } else { i * bits }).collect();
-    out.extend(numbers.chunks(count).map(|numbers| {
-        numbers.iter().zip(&places).fold(0, |byte, (number, place)| byte | (number & highest) << place)
-    }));
+    match (bits, is_big) {
+        (1, true) => put::<8>(numbers, [7, 6, 5, 4, 3, 2, 1, 0], highest, out),
+        (1, false) => put::<8>(numbers, [0, 1, 2, 3, 4, 5, 6, 7], highest, out),
+        (2, true) => put::<4>(numbers, [6, 4, 2, 0], highest, out),
+        (2, false) => put::<4>(numbers, [0, 2, 4, 6], highest, out),
+        (_, true) => put::<2>(numbers, [4, 0], highest, out),
+        (_, false) => put::<2>(numbers, [0, 4], highest, out),
+    }
     Ok(())
+}
+
+/// `places` says where the bits of each of `N` numbers go in their byte.
+fn put<const N: usize>(numbers: &[u8], places: [u8; N], highest: u8, out: &mut Vec<u8>) {
+    out.extend(numbers.as_chunks::<N>().0.iter().map(|numbers| {
+        let mut byte = 0;
+        for (number, place) in numbers.iter().zip(places) {
+            byte |= (number & highest) << place;
+        }
+        byte
+    }));
 }
 
 /// What PSRFITS has beside the numbers: `(number - ZERO_OFF) * scale + offset`, and the weight of each channel. Empty

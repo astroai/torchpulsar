@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::{Array, DType, Error, Result, pool};
-use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, scatter, swap};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, Repeat, each_part, scatter, swap};
 
 use crate::formats::vdif::{Found, Frames};
 use crate::header::unsupported;
@@ -18,6 +18,11 @@ const GAP: u64 = 1 << 14;
 /// If a channel has its samples together, a part has at least so many bytes of each, but not more than `MOST` of all.
 const TOGETHER: u64 = 1 << 16;
 const MOST: u64 = 1 << 26;
+
+/// The numbers of a tile take so many bytes in memory.
+const TILE: usize = 1 << 15;
+/// If a box has only one of so many numbers with few bits, each is read alone, and the others are not unpacked.
+const SPARSE: usize = 8;
 
 /// A file with its header.
 #[derive(Clone)]
@@ -225,6 +230,7 @@ fn each_run(layout: &Layout, time: Axis, mut take: impl FnMut(Run)) {
 /// An axis of a box: how often it goes on, and by how many numbers in the file and in memory.
 #[derive(Clone, Copy)]
 struct Step {
+    axis: usize,
     count: usize,
     from: u64,
     to: usize,
@@ -235,14 +241,15 @@ fn steps(layout: &Layout, part: &Part, first: u64, count: usize) -> (u64, [Step;
     let [time, inner @ ..] = part;
     let mut from = first * layout.strides[0];
     let mut to = 1;
-    let mut steps = [Step { count: 1, from: 0, to: 0 }; 4];
+    let mut steps = [Step { axis: 0, count: 1, from: 0, to: 0 }; 4];
     for (i, axis) in inner.iter().enumerate().rev() {
         from += axis.start * layout.strides[i + 1];
         // The step of a single index can be any number.
-        steps[i + 1] = Step { count: axis.count, from: layout.strides[i + 1].saturating_mul(axis.step), to };
+        steps[i + 1] =
+            Step { axis: i + 1, count: axis.count, from: layout.strides[i + 1].saturating_mul(axis.step), to };
         to *= axis.count;
     }
-    steps[0] = Step { count, from: layout.strides[0].saturating_mul(time.step), to };
+    steps[0] = Step { axis: 0, count, from: layout.strides[0].saturating_mul(time.step), to };
     steps.sort_by_key(|step| step.from);
     (from, steps)
 }
@@ -339,23 +346,75 @@ fn found(open: &Open, part: &Part, out: &mut [u8], lost: &mut Vec<Lost>) -> Resu
     }
     let size = layout.dtype.size();
     let swapped = (size > 1 && layout.is_big != cfg!(target_endian = "big")).then_some(size);
-    let mut gather = Gather::new(origin, Encoding::Plain { size, swapped }, Goal::Read(out));
-    let mut done = Ok(());
+    let encoding = Encoding::Plain { size, swapped };
     let row = len(part) / part[0].count;
+    if is_by_channel(layout) && part[2].count > 1 {
+        return by_channel(open, part, encoding, out, lost);
+    }
+    let mut gather = Gather::new(origin, encoding, Goal::Read(out));
+    let mut done = Ok(());
     each_run(layout, part[0], |run| {
         let Some(bytes) = run.block else {
             lost.push(Lost { indices: run.indices, polarization: None });
             return;
         };
+        if done.is_err() {
+            return;
+        }
         let (from, steps) = steps(layout, part, run.first, run.indices.len());
         let mut block = Block::run(bytes, from, run.indices.start * row, 1);
         steps.iter().for_each(|step| block.repeat(step.count, step.from, step.to));
-        if done.is_ok() {
-            done = gather.add(block);
-        }
+        done = gather.add(block);
     });
     done?;
     gather.finish()
+}
+
+/// The same if each channel has its samples together. Neighbours in memory are far from each other in the file then. So
+/// this first reads what it needs, and turns it in tiles that a cache has room for.
+fn by_channel(open: &Open, part: &Part, encoding: Encoding, out: &mut [u8], lost: &mut Vec<Lost>) -> Result<()> {
+    let row = len(part) / part[0].count;
+    let tile = (TILE / (row * encoding.size())).max(16);
+    let mut done = Ok(());
+    let mut turn = |block: u64, run: &Run, memory: &mut Vec<u8>| {
+        let count = run.indices.len();
+        let numbers = room(memory, count * row * encoding.size())?;
+        let (from, mut steps) = steps(&open.layout, part, run.first, count);
+        // Without what lies between them in the file.
+        let mut wanted = Block::run(block, from, 0, 1);
+        let mut next = 1;
+        for step in &mut steps {
+            wanted.repeat(step.count, step.from, next);
+            step.from = next as u64;
+            next *= step.count;
+        }
+        let mut gather = Gather::new(&open.origin, encoding, Goal::Read(numbers));
+        gather.add(wanted)?;
+        gather.finish()?;
+        let place = steps.iter().position(|step| step.axis == 0).expect("all axes are there");
+        let time = steps[place].from;
+        if place > 1 {
+            // The innermost loop is the longest one, but both parts of a number stay together.
+            steps[1..=place].rotate_right(1);
+        }
+        for first in (0..count).step_by(tile) {
+            let mut block = Block::run(0, first as u64 * time, (run.indices.start + first) * row, 1);
+            for step in steps {
+                let count = if step.axis == 0 { tile.min(count - first) } else { step.count };
+                block.repeat(count, step.from, step.to);
+            }
+            scatter(numbers, 0, &block, Encoding::Plain { size: encoding.size(), swapped: None }, out)?;
+        }
+        Ok(())
+    };
+    UNPACKED.with_borrow_mut(|memory| {
+        each_run(&open.layout, part[0], |run| match run.block {
+            Some(block) if done.is_ok() => done = turn(block, &run, memory),
+            Some(_) => (),
+            None => lost.push(Lost { indices: run.indices, polarization: None }),
+        });
+    });
+    done
 }
 
 /// Numbers of 1, 2 or 4 bits.
@@ -401,26 +460,44 @@ fn view<'a>(open: &'a Open, range: Range<u64>, memory: &'a mut Vec<u8>) -> Resul
 fn unpack_box(layout: &Layout, bytes: &[u8], first: usize, to: usize, steps: &[Step], out: &mut [u8]) -> Result<()> {
     let mut block = Block::run(0, first as u64, to, 1);
     steps.iter().for_each(|step| block.repeat(step.count, step.from, step.to));
-    let (bits, is_big) = (layout.bits, layout.is_big);
-    match block.repeats[..] {
-        [] => {
-            unpack(bytes, first, bits, is_big, &mut out[to..to + block.run]);
-            Ok(())
-        }
+    let (bits, is_big, run) = (layout.bits, layout.is_big, block.run);
+    let all = extent(steps) as usize;
+    let wanted = steps.iter().map(|step| step.count).product::<usize>();
+    if block.repeats.is_empty() || run >= 16 {
         // Rows that are long enough go straight to their place.
-        [rows] if block.run >= 16 => {
-            for i in 0..rows.count {
-                let first = first + i * rows.from as usize;
-                unpack(bytes, first, bits, is_big, &mut out[to + i * rows.to..][..block.run]);
+        each_place(&block.repeats, first, to, &mut |from, to| {
+            unpack(bytes, from, bits, is_big, &mut out[to..to + run]);
+        });
+    } else if all / SPARSE >= wanted {
+        each_place(&block.repeats, first, to, &mut |from, to| {
+            for (i, out) in out[to..to + run].iter_mut().enumerate() {
+                *out = one(bytes, from + i, bits as usize, is_big);
             }
-            Ok(())
-        }
-        _ => UNPACKED.with_borrow_mut(|memory| {
-            let unpacked = room(memory, extent(steps) as usize)?;
+        });
+    } else {
+        return UNPACKED.with_borrow_mut(|memory| {
+            let unpacked = room(memory, all)?;
             unpack(bytes, first, bits, is_big, unpacked);
             scatter(unpacked, first as u64, &block, Encoding::Plain { size: 1, swapped: None }, out)
-        }),
+        });
     }
+    Ok(())
+}
+
+/// Calls `take` with each place of a run, in the file and in memory.
+fn each_place(repeats: &[Repeat], from: usize, to: usize, take: &mut impl FnMut(usize, usize)) {
+    let Some((outer, inner)) = repeats.split_last() else { return take(from, to) };
+    for i in 0..outer.count {
+        let (from, to) = (from + i * outer.from as usize, to + i * outer.to);
+        if inner.is_empty() { take(from, to) } else { each_place(inner, from, to, take) }
+    }
+}
+
+/// A single number.
+fn one(bytes: &[u8], at: usize, bits: usize, is_big: bool) -> u8 {
+    let place = at * bits % 8;
+    let shift = if is_big { 8 - bits - place } else { place };
+    bytes[at * bits / 8] >> shift & (u8::MAX >> (8 - bits))
 }
 
 /// Calls `take` with places of frames that are read together, and which of the indices are in them.

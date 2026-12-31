@@ -10,7 +10,9 @@ use bolide_base::file::Bytes;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use torchpulsar::file::File;
+use torchpulsar::layout::Last;
 use torchpulsar::read::{Axis, Numbers, Open, column, read};
+use torchpulsar::recording::Recording;
 
 /// A window that is larger is not read.
 const MOST: usize = 1 << 20;
@@ -43,10 +45,19 @@ fn look(open: &Open, seed: u64) -> Result<()> {
         places = places.iter().flat_map(|place| indices.clone().map(move |i| place * len + i)).collect();
     }
     for numbers in [Numbers::Raw, Numbers::Scaled { is_weighted: true }] {
-        let Ok(all) = read(open, &[whole], &whole.map(|axis| axis.count), numbers) else { continue };
-        let size = all.dtype().size();
+        // Complex numbers have both parts.
+        let is_complex = open.layout.last == Last::Parts && numbers != Numbers::Raw;
+        if is_complex && part[3] != whole[3] {
+            continue;
+        }
+        let shape = |part: &[Axis; 4]| {
+            let shape = part.map(|axis| axis.count);
+            if is_complex { shape[..3].to_vec() } else { shape.to_vec() }
+        };
+        let Ok(all) = read(open, &[whole], &shape(&whole), numbers) else { continue };
+        let size = numbers.size(&open.layout);
         let wanted = places.iter().flat_map(|&i| &all.bytes()[i as usize * size..][..size]);
-        let found = read(open, &[part], &part.map(|axis| axis.count), numbers).expect("all of it could be read");
+        let found = read(open, &[part], &shape(&part), numbers).expect("all of it could be read");
         let wanted: Vec<u8> = wanted.copied().collect();
         assert!(same(found.bytes(), &wanted, numbers), "a part differs from the same places of the whole");
     }
@@ -69,5 +80,6 @@ fuzz_target!(|bytes: &[u8]| {
     let seed = bytes.iter().fold(1u64, |all, byte| all.wrapping_mul(31).wrapping_add(u64::from(*byte)));
     if let Ok(file) = File::of(Bytes(Arc::new(bytes.to_vec())), "bytes") {
         let _ = file.with(|open| look(open, seed));
+        let _ = Recording::open(vec![file], true).and_then(|recording| recording.gaps());
     }
 });
